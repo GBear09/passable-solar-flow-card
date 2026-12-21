@@ -65,7 +65,9 @@ home_today_entity: sensor.my_home_home_usage
 show_self_powered: true
 show_cost: true
 show_forecast: true
+forecast_position: inline # inline (corner tiles next to Solar) | bottom
 show_load_groups: true
+load_groups_layout: grid # grid | compact
 show_active_appliances: true
 show_nav_buttons: true
 

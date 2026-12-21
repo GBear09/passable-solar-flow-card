@@ -1,6 +1,6 @@
 /**
  * Passable Solar Flow Card
- * Version: 1.3.0
+ * Version: 1.4.0
  * GitHub: https://github.com/GBear09/passable-solar-flow-card
  *
  * Ultra-low-CPU Material 3 Expressive power flow card for Home Assistant.
@@ -10,7 +10,7 @@
  * daily net cost/credit, self-powered percentage, and off-grid backup estimates.
  */
 
-const CARD_VERSION = "1.3.0";
+const CARD_VERSION = "1.4.0";
 
 const LitElement = Object.getPrototypeOf(
   customElements.get("ha-panel-lovelace") ||
@@ -93,7 +93,7 @@ function _toNum(stateObj, fallback = 0) {
 function _fmtKw(kw, preferWattsBelowOne = false, kiloDecimals = 2) {
   const abs = Math.abs(kw);
   const d = Math.max(0, Math.min(3, Number.isFinite(Number(kiloDecimals)) ? Number(kiloDecimals) : 2));
-  if (preferWattsBelowOne && abs > 0.0005 && abs < 1) {
+  if (preferWattsBelowOne && abs < 1) {
     return `${Math.round(kw * 1000)} W`;
   }
   if (abs < 0.005) return `${(0).toFixed(d)} kW`;
@@ -199,7 +199,9 @@ class PassableSolarFlowCard extends LitElement {
       show_self_powered: true,
       show_cost: true,
       show_forecast: true,
+      forecast_position: "inline",
       show_load_groups: true,
+      load_groups_layout: "grid",
       show_active_appliances: true,
       show_home_source_mix: true,
       show_nav_buttons: true,
@@ -295,7 +297,9 @@ class PassableSolarFlowCard extends LitElement {
       show_self_powered: true,
       show_cost: true,
       show_forecast: true,
+      forecast_position: "inline",
       show_load_groups: true,
+      load_groups_layout: "grid",
       show_active_appliances: true,
       show_home_source_mix: true,
       show_nav_buttons: true,
@@ -769,9 +773,9 @@ class PassableSolarFlowCard extends LitElement {
     }
   }
 
-  async _openSolarForecastModal() {
+  async _openSolarForecastModal(initialDay = "today") {
     this._forecastModalOpen = true;
-    this._forecastDay = "today";
+    this._forecastDay = initialDay === "tomorrow" ? "tomorrow" : "today";
     this._forecastHoverIdx = null;
     this._forecastLoading = true;
     this._forecastError = null;
@@ -1066,23 +1070,29 @@ class PassableSolarFlowCard extends LitElement {
     const branches = branchData.items;
     const bCount = branches.length;
     const hasLowerRow = bCount >= 3;
-    const stageHeight = hasLowerRow ? 380 : 294;
+    const stageHeight = hasLowerRow ? 324 : 250;
     const hasFlankers = bCount >= 1;
     const homeLeftEdge = hasFlankers ? 120 : 108;
     const homeRightEdge = hasFlankers ? 240 : 252;
     const branchAccent = (item, idx) => item.color || GROUP_FALLBACK_COLORS[idx % GROUP_FALLBACK_COLORS.length];
 
+    const showInlineForecast = c.show_forecast && (c.forecast_position || "inline") === "inline";
+    const fcTodayOk = showInlineForecast && m.forecastTodayKwh !== null && m.forecastTodayKwh > 0;
+    const fcGen = m.solarTodayKwh ?? 0;
+    const fcPct = fcTodayOk ? Math.max(0, Math.min(100, Math.round((fcGen / m.forecastTodayKwh) * 100))) : 0;
+    const fcRightOk = showInlineForecast && (m.forecastTomorrowKwh !== null || m.forecastNowKw !== null);
+
     // Strictly orient every SVG line from SOURCE -> SINK so negative dashoffset matches the arrow!
     const gridLine = m.offGrid
-      ? this._renderBusLine(108, 144, 180, 144, 0, "var(--m3-danger)", { x: 144, y: 144 }, "left", true, refKw)
+      ? this._renderBusLine(108, 122, 180, 122, 0, "var(--m3-danger)", { x: 144, y: 122 }, "left", true, refKw)
       : m.gridExportKw >= 0.01
-      ? this._renderBusLine(180, 144, 108, 144, m.gridExportKw, "var(--psfc-export)", { x: 140, y: 144 }, "left", false, refKw)
-      : this._renderBusLine(108, 144, 180, 144, m.gridImportKw, "var(--psfc-grid)", { x: 148, y: 144 }, "right", false, refKw);
+      ? this._renderBusLine(180, 122, 108, 122, m.gridExportKw, "var(--psfc-export)", { x: 140, y: 122 }, "left", false, refKw)
+      : this._renderBusLine(108, 122, 180, 122, m.gridImportKw, "var(--psfc-grid)", { x: 148, y: 122 }, "right", false, refKw);
 
     const battLine =
       m.battChargingKw >= 0.01
-        ? this._renderBusLine(180, 144, 252, 144, m.battChargingKw, "var(--psfc-batt)", { x: 218, y: 144 }, "right", false, refKw)
-        : this._renderBusLine(252, 144, 180, 144, m.battDischargingKw, "var(--psfc-solar)", { x: 214, y: 144 }, "left", false, refKw);
+        ? this._renderBusLine(180, 122, 252, 122, m.battChargingKw, "var(--psfc-batt)", { x: 218, y: 122 }, "right", false, refKw)
+        : this._renderBusLine(252, 122, 180, 122, m.battDischargingKw, "var(--psfc-solar)", { x: 214, y: 122 }, "left", false, refKw);
 
     const hubDotColor = m.offGrid
       ? "var(--m3-danger)"
@@ -1103,51 +1113,103 @@ class PassableSolarFlowCard extends LitElement {
     return html`
       <div class="hub-stage" style="height: ${stageHeight}px;">
         <svg class="hub-svg" viewBox="0 0 360 ${stageHeight}" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
-          ${this._renderBusLine(180, 74, 180, 144, m.solarKw, "var(--psfc-solar)", { x: 180, y: 110 }, "down", false, refKw)}
+          ${this._renderBusLine(180, 68, 180, 122, m.solarKw, "var(--psfc-solar)", { x: 180, y: 96 }, "down", false, refKw)}
           ${gridLine}
           ${battLine}
-          ${this._renderBusLine(180, 144, 180, 214, m.homeKw, "var(--psfc-home)", { x: 180, y: 180 }, "down", false, refKw)}
+          ${this._renderBusLine(180, 122, 180, 174, m.homeKw, "var(--psfc-home)", { x: 180, y: 149 }, "down", false, refKw)}
 
           <!-- Active Load Branches (flipped automatically if accept_negative feeds Home) -->
           ${bCount >= 1
             ? branches[0].isFeedingHome
-              ? this._renderBusLine(92, 253, homeLeftEdge, 253, branches[0].kw, branchAccent(branches[0], 0), { x: 108, y: 253 }, "right", false, refKw)
-              : this._renderBusLine(homeLeftEdge, 253, 92, 253, branches[0].kw, branchAccent(branches[0], 0), { x: 104, y: 253 }, "left", false, refKw)
+              ? this._renderBusLine(92, 211, homeLeftEdge, 211, branches[0].kw, branchAccent(branches[0], 0), { x: 108, y: 211 }, "right", false, refKw)
+              : this._renderBusLine(homeLeftEdge, 211, 92, 211, branches[0].kw, branchAccent(branches[0], 0), { x: 104, y: 211 }, "left", false, refKw)
             : ""}
           ${bCount >= 2
             ? branches[1].isFeedingHome
-              ? this._renderBusLine(268, 253, homeRightEdge, 253, branches[1].kw, branchAccent(branches[1], 1), { x: 252, y: 253 }, "left", false, refKw)
-              : this._renderBusLine(homeRightEdge, 253, 268, 253, branches[1].kw, branchAccent(branches[1], 1), { x: 256, y: 253 }, "right", false, refKw)
+              ? this._renderBusLine(268, 211, homeRightEdge, 211, branches[1].kw, branchAccent(branches[1], 1), { x: 252, y: 211 }, "left", false, refKw)
+              : this._renderBusLine(homeRightEdge, 211, 268, 211, branches[1].kw, branchAccent(branches[1], 1), { x: 256, y: 211 }, "right", false, refKw)
             : ""}
           ${bCount === 3
             ? branches[2].isFeedingHome
-              ? this._renderBusLine(180, 320, 180, 292, branches[2].kw, branchAccent(branches[2], 2), { x: 180, y: 304 }, "up", false, refKw)
-              : this._renderBusLine(180, 292, 180, 320, branches[2].kw, branchAccent(branches[2], 2), { x: 180, y: 307 }, "down", false, refKw)
+              ? this._renderBusLine(180, 268, 180, 248, branches[2].kw, branchAccent(branches[2], 2), { x: 180, y: 257 }, "up", false, refKw)
+              : this._renderBusLine(180, 248, 180, 268, branches[2].kw, branchAccent(branches[2], 2), { x: 180, y: 259 }, "down", false, refKw)
             : ""}
           ${bCount >= 4
             ? svg`
                 ${this._renderBranchPath(
-                  branches[2].isFeedingHome ? "M 90 320 C 90 302, 160 310, 160 292" : "M 160 292 C 160 310, 90 302, 90 320",
+                  branches[2].isFeedingHome ? "M 90 268 C 90 256, 160 260, 160 248" : "M 160 248 C 160 260, 90 256, 90 268",
                   branches[2].kw,
                   branchAccent(branches[2], 2),
-                  { x: branches[2].isFeedingHome ? 160 : 90, y: branches[2].isFeedingHome ? 298 : 314 },
+                  { x: branches[2].isFeedingHome ? 160 : 90, y: branches[2].isFeedingHome ? 253 : 263 },
                   branches[2].isFeedingHome ? "up" : "down",
                   refKw
                 )}
                 ${this._renderBranchPath(
-                  branches[3].isFeedingHome ? "M 270 320 C 270 302, 200 310, 200 292" : "M 200 292 C 200 310, 270 302, 270 320",
+                  branches[3].isFeedingHome ? "M 270 268 C 270 256, 200 260, 200 248" : "M 200 248 C 200 260, 270 256, 270 268",
                   branches[3].kw,
                   branchAccent(branches[3], 3),
-                  { x: branches[3].isFeedingHome ? 200 : 270, y: branches[3].isFeedingHome ? 298 : 314 },
+                  { x: branches[3].isFeedingHome ? 200 : 270, y: branches[3].isFeedingHome ? 253 : 263 },
                   branches[3].isFeedingHome ? "up" : "down",
                   refKw
                 )}
               `
             : ""}
 
-          <circle cx="180" cy="144" r="7" fill="var(--m3-surface-high)" stroke="var(--m3-outline-variant)" stroke-width="1.5" />
-          <circle cx="180" cy="144" r="2.8" fill="${hubDotColor}" />
+          <circle cx="180" cy="122" r="7" fill="var(--m3-surface-high)" stroke="var(--m3-outline-variant)" stroke-width="1.5" />
+          <circle cx="180" cy="122" r="2.8" fill="${hubDotColor}" />
         </svg>
+
+        ${fcTodayOk
+          ? html`
+              <button
+                type="button"
+                class="corner-node corner-forecast-today"
+                title="Today's Solar Forecast: ${fcGen.toFixed(2)} / ${m.forecastTodayKwh.toFixed(2)} kWh (${fcPct}%)"
+                @click=${() => this._openSolarForecastModal("today")}
+              >
+                <ha-ripple></ha-ripple>
+                <div class="corner-head">
+                  <span class="corner-label">Forecast</span>
+                  <span class="corner-pct tabular">${fcPct}%</span>
+                </div>
+                <div class="corner-val tabular">${fcGen.toFixed(1)}/${m.forecastTodayKwh.toFixed(1)}<span class="corner-unit"> kWh</span></div>
+                <div class="mini-bar">
+                  <div class="mini-bar-fill" style="width:${fcPct}%; background:var(--psfc-solar);"></div>
+                </div>
+                <div class="corner-sub tabular">${m.forecastRemKwh !== null ? `Rem ${m.forecastRemKwh.toFixed(1)} kWh` : "Today est"}</div>
+              </button>
+            `
+          : ""}
+
+        ${fcRightOk
+          ? html`
+              <button
+                type="button"
+                class="corner-node corner-forecast-tomorrow"
+                title="${m.forecastTomorrowKwh !== null ? `Tomorrow's Forecast: ${m.forecastTomorrowKwh.toFixed(1)} kWh` : `Expected now: ${m.forecastNowKw.toFixed(2)} kW`}"
+                @click=${() => this._openSolarForecastModal(m.forecastTomorrowKwh !== null ? "tomorrow" : "today")}
+              >
+                <ha-ripple></ha-ripple>
+                ${m.forecastTomorrowKwh !== null
+                  ? html`
+                      <div class="corner-head">
+                        <span class="corner-label">Tomorrow</span>
+                        <ha-icon class="corner-icon" icon="mdi:weather-sunny"></ha-icon>
+                      </div>
+                      <div class="corner-val tabular">${m.forecastTomorrowKwh.toFixed(1)}<span class="corner-unit"> kWh</span></div>
+                      <div class="corner-sub tabular">${m.forecastNowKw !== null ? `Now ~${m.forecastNowKw.toFixed(2)} kW` : "Forecast"}</div>
+                    `
+                  : html`
+                      <div class="corner-head">
+                        <span class="corner-label">Exp Now</span>
+                        <ha-icon class="corner-icon" icon="mdi:weather-sunny"></ha-icon>
+                      </div>
+                      <div class="corner-val tabular">${m.forecastNowKw.toFixed(2)}<span class="corner-unit"> kW</span></div>
+                      <div class="corner-sub">Expected</div>
+                    `}
+              </button>
+            `
+          : ""}
 
         <!-- Solar Node (Top) -->
         <button
@@ -1477,6 +1539,7 @@ class PassableSolarFlowCard extends LitElement {
   _renderLoadGroups(homeKw) {
     if (!this.config.show_load_groups || !(this.config.load_groups || []).length) return "";
     const { groups, total } = this._computeLoadGroups(homeKw);
+    const isCompact = (this.config.load_groups_layout || "grid") === "compact";
     return html`
       <div class="section-block">
         <div class="section-head">
@@ -1491,31 +1554,54 @@ class PassableSolarFlowCard extends LitElement {
               : "";
           })}
         </div>
-        <div class="group-grid">
-          ${groups.map((g) => {
-            const pct = Math.round((g.kw / total) * 100);
-            return html`
-              <button
-                type="button"
-                class="group-chip"
-                @click=${() => _fireMoreInfo(this, g.entity)}
-              >
-                <ha-ripple></ha-ripple>
-                <span class="group-left">
-                  <span class="group-dot" style="background:${g.color};"></span>
-                  <span class="group-name">${g.name}</span>
-                </span>
-                <span class="group-right tabular">${_fmtKw(g.kw, true)} <span class="group-pct">${pct}%</span></span>
-              </button>
-            `;
-          })}
-        </div>
+        ${isCompact
+          ? html`
+              <div class="group-inline-strip">
+                ${groups.map((g) => {
+                  const pct = Math.round((g.kw / total) * 100);
+                  return html`
+                    <button
+                      type="button"
+                      class="group-inline-item"
+                      title="${g.name}: ${_fmtKw(g.kw, true)} (${pct}%)"
+                      @click=${() => _fireMoreInfo(this, g.entity)}
+                    >
+                      <span class="group-dot" style="background:${g.color};"></span>
+                      <span class="group-inline-name">${g.name}</span>
+                      <span class="group-inline-val tabular">${_fmtKw(g.kw, true)}</span>
+                      ${pct > 0 ? html`<span class="group-inline-pct tabular">${pct}%</span>` : ""}
+                    </button>
+                  `;
+                })}
+              </div>
+            `
+          : html`
+              <div class="group-grid">
+                ${groups.map((g) => {
+                  const pct = Math.round((g.kw / total) * 100);
+                  return html`
+                    <button
+                      type="button"
+                      class="group-chip"
+                      @click=${() => _fireMoreInfo(this, g.entity)}
+                    >
+                      <ha-ripple></ha-ripple>
+                      <span class="group-left">
+                        <span class="group-dot" style="background:${g.color};"></span>
+                        <span class="group-name">${g.name}</span>
+                      </span>
+                      <span class="group-right tabular">${_fmtKw(g.kw, true)} <span class="group-pct">${pct}%</span></span>
+                    </button>
+                  `;
+                })}
+              </div>
+            `}
       </div>
     `;
   }
 
   _renderForecast(m) {
-    if (!this.config.show_forecast) return "";
+    if (!this.config.show_forecast || (this.config.forecast_position || "inline") !== "bottom") return "";
     if (m.forecastTodayKwh === null || m.forecastTodayKwh <= 0) return "";
     const gen = m.solarTodayKwh ?? 0;
     const pct = Math.max(0, Math.min(100, Math.round((gen / m.forecastTodayKwh) * 100)));
@@ -1703,10 +1789,10 @@ class PassableSolarFlowCard extends LitElement {
       }
 
       .card-inner {
-        padding: 16px;
+        padding: 12px 14px;
         display: flex;
         flex-direction: column;
-        gap: 14px;
+        gap: 10px;
       }
 
       /* Header */
@@ -1878,8 +1964,9 @@ class PassableSolarFlowCard extends LitElement {
         top: 0;
         left: 50%;
         transform: translateX(-50%);
-        width: 140px;
-        height: 74px;
+        width: 132px;
+        height: 68px;
+        padding: 6px 9px;
         background: var(--psfc-solar-bg);
       }
       .node-solar:hover {
@@ -1892,11 +1979,87 @@ class PassableSolarFlowCard extends LitElement {
         border-color: color-mix(in srgb, var(--psfc-solar) 65%, transparent);
       }
 
+      /* Upper Corner Solar Forecast Tiles */
+      .corner-node {
+        position: absolute;
+        top: 0;
+        width: 106px;
+        height: 68px;
+        padding: 6px 8px;
+        box-sizing: border-box;
+        border-radius: var(--m3-radius-md);
+        border: 1px solid color-mix(in srgb, var(--psfc-solar) 35%, var(--m3-outline-variant));
+        background: var(--m3-surface);
+        text-align: left;
+        cursor: pointer;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        overflow: hidden;
+        transition: transform var(--m3-spatial-fast), background var(--m3-effects-fast);
+      }
+      .corner-node:hover {
+        transform: translateY(-1px);
+        background: var(--m3-surface-high);
+      }
+      .corner-node:active {
+        transform: scale(0.96);
+      }
+      .corner-forecast-today {
+        left: 0;
+      }
+      .corner-forecast-tomorrow {
+        right: 0;
+      }
+      .corner-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 4px;
+      }
+      .corner-label {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--m3-on-surface-variant);
+        white-space: nowrap;
+      }
+      .corner-pct {
+        font-size: 11px;
+        font-weight: 700;
+        color: var(--psfc-solar);
+      }
+      .corner-icon {
+        --mdc-icon-size: 13px;
+        color: var(--psfc-solar);
+      }
+      .corner-val {
+        font-size: 12.5px;
+        font-weight: 700;
+        line-height: 1.2;
+        color: var(--m3-on-surface);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .corner-unit {
+        font-size: 10.5px;
+        font-weight: 600;
+        color: var(--m3-on-surface-variant);
+      }
+      .corner-sub {
+        font-size: 11px;
+        color: var(--m3-on-surface-variant);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
       .node-grid {
         left: 0;
-        top: 106px;
+        top: 86px;
         width: 108px;
-        height: 76px;
+        height: 72px;
+        padding: 6px 9px;
         background: var(--psfc-grid-bg);
       }
       .node-grid:hover {
@@ -1919,9 +2082,10 @@ class PassableSolarFlowCard extends LitElement {
 
       .node-battery {
         right: 0;
-        top: 106px;
+        top: 86px;
         width: 108px;
-        height: 76px;
+        height: 72px;
+        padding: 6px 9px;
         background: var(--psfc-batt-bg);
       }
       .node-battery:hover {
@@ -1939,17 +2103,17 @@ class PassableSolarFlowCard extends LitElement {
       }
 
       .node-home {
-        top: 214px;
+        top: 174px;
         left: 50%;
         transform: translateX(-50%);
         width: 144px;
-        height: 78px;
-        padding: 7px 10px;
+        height: 74px;
+        padding: 6px 9px;
         background: var(--psfc-home-bg);
       }
       .node-home.has-branches {
         width: 120px;
-        padding: 7px 9px;
+        padding: 6px 8px;
       }
       .source-mix-bar {
         display: flex;
@@ -1959,7 +2123,7 @@ class PassableSolarFlowCard extends LitElement {
         background: var(--m3-surface-high);
         overflow: hidden;
         gap: 1px;
-        margin-top: 4px;
+        margin-top: 3px;
       }
       .source-mix-seg {
         height: 100%;
@@ -2015,22 +2179,22 @@ class PassableSolarFlowCard extends LitElement {
       }
       .branch-left {
         left: 0;
-        top: 219px;
+        top: 177px;
         width: 92px;
         height: 68px;
       }
       .branch-right {
         right: 0;
-        top: 219px;
+        top: 177px;
         width: 92px;
         height: 68px;
       }
       .branch-bottom-center {
-        top: 320px;
+        top: 268px;
         left: 50%;
         transform: translateX(-50%);
         width: 152px;
-        height: 58px;
+        height: 54px;
       }
       .branch-bottom-center:hover {
         transform: translate(-50%, -1px);
@@ -2040,15 +2204,15 @@ class PassableSolarFlowCard extends LitElement {
       }
       .branch-bottom-left {
         left: 16px;
-        top: 320px;
+        top: 268px;
         width: 148px;
-        height: 58px;
+        height: 54px;
       }
       .branch-bottom-right {
         right: 16px;
-        top: 320px;
+        top: 268px;
         width: 148px;
-        height: 58px;
+        height: 54px;
       }
       .branch-head {
         display: flex;
@@ -2136,7 +2300,7 @@ class PassableSolarFlowCard extends LitElement {
         font-size: 15px;
         font-weight: 700;
         line-height: 1.25;
-        margin-top: 2px;
+        margin-top: 1px;
         color: var(--m3-on-surface);
       }
       .node-sub {
@@ -2154,7 +2318,7 @@ class PassableSolarFlowCard extends LitElement {
         border-radius: var(--m3-radius-full);
         background: var(--m3-surface-high);
         overflow: hidden;
-        margin-top: 4px;
+        margin-top: 3px;
       }
       .mini-bar-fill {
         height: 100%;
@@ -2164,11 +2328,11 @@ class PassableSolarFlowCard extends LitElement {
 
       /* Section Blocks */
       .section-block {
-        padding-top: 12px;
+        padding-top: 8px;
         border-top: 1px solid color-mix(in srgb, var(--m3-outline-variant) 55%, transparent);
         display: flex;
         flex-direction: column;
-        gap: 8px;
+        gap: 6px;
       }
       .section-head {
         display: flex;
@@ -2189,7 +2353,7 @@ class PassableSolarFlowCard extends LitElement {
       .dist-bar {
         display: flex;
         width: 100%;
-        height: 10px;
+        height: 7px;
         border-radius: var(--m3-radius-full);
         overflow: hidden;
         gap: 2px;
@@ -2198,6 +2362,42 @@ class PassableSolarFlowCard extends LitElement {
       .dist-seg {
         height: 100%;
         transition: width var(--m3-effects-fast);
+      }
+      .group-inline-strip {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 4px 8px;
+      }
+      .group-inline-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        border: 0;
+        background: transparent;
+        padding: 2px 4px;
+        border-radius: var(--m3-radius-sm);
+        font-size: 12px;
+        cursor: pointer;
+        color: var(--m3-on-surface);
+        white-space: nowrap;
+        transition: background var(--m3-effects-fast);
+      }
+      .group-inline-item:hover {
+        background: var(--m3-surface-high);
+      }
+      .group-inline-name {
+        font-weight: 500;
+        color: var(--m3-on-surface-variant);
+      }
+      .group-inline-val {
+        font-weight: 700;
+        color: var(--m3-on-surface);
+      }
+      .group-inline-pct {
+        font-size: 11px;
+        color: var(--m3-on-surface-variant);
       }
       .group-grid {
         display: grid;
@@ -2211,7 +2411,7 @@ class PassableSolarFlowCard extends LitElement {
         align-items: center;
         justify-content: space-between;
         gap: 6px;
-        padding: 7px 9px;
+        padding: 5px 8px;
         border-radius: var(--m3-radius-md);
         border: 1px solid color-mix(in srgb, var(--m3-outline-variant) 55%, transparent);
         background: var(--m3-surface);
@@ -2493,9 +2693,11 @@ class PassableSolarFlowCard extends LitElement {
           stroke-dasharray: none !important;
         }
         .flow-node,
+        .corner-node,
         .branch-node,
         .nav-btn,
         .group-chip,
+        .group-inline-item,
         .mini-bar-fill,
         .source-mix-seg,
         .branch-bar-fill,
@@ -2655,6 +2857,28 @@ class PassableSolarFlowCardEditor extends LitElement {
             ${this._renderNumber("Grid Tolerance (W)", "grid_tolerance_w", 25, 5)}
             ${this._renderNumber("Battery Tolerance (W)", "battery_tolerance_w", 25, 5)}
             ${this._renderNumber("Min update interval (ms)", "min_update_interval_ms", 1000, 100)}
+            <label class="field">
+              <span class="field-label">Solar Forecast Position</span>
+              <select
+                class="m3-input"
+                .value=${this.config.forecast_position || "inline"}
+                @change=${(e) => this._update("forecast_position", e.target.value)}
+              >
+                <option value="inline">Inline next to Solar (compact)</option>
+                <option value="bottom">Bottom progress bar</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">SPAN Load Groups Layout</span>
+              <select
+                class="m3-input"
+                .value=${this.config.load_groups_layout || "grid"}
+                @change=${(e) => this._update("load_groups_layout", e.target.value)}
+              >
+                <option value="grid">2-column chip grid</option>
+                <option value="compact">Compact 1-line strip</option>
+              </select>
+            </label>
             <div class="toggle-grid">
               ${this._renderToggle("Dim idle nodes", "dim_idle_nodes", true)}
               ${this._renderToggle("Home source-mix bar", "show_home_source_mix", true)}

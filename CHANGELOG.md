@@ -5,6 +5,17 @@ All notable changes to **Passable Solar Flow Card** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-21
+
+### Added
+- **Inline Corner Solar Forecast (`forecast_position: "inline"`, default)**: Moves today's forecast progress (top-left) and tomorrow's forecast / expected now (top-right) into the previously blank upper corners flanking the **Solar** node, removing the bottom forecast row. Tapping either corner tile opens the interactive Solar Forecast modal directly on Today or Tomorrow.
+- **Compact 1-Line SPAN Load Groups (`load_groups_layout: "compact"`)**: Optional single-line inline legend strip below the stacked proportional bar to save vertical space while keeping tap-to-inspect and readable `12px` text.
+- Added `Solar Forecast Position` and `SPAN Load Groups Layout` dropdowns to the visual UI editor.
+
+### Changed
+- Tightened the Hub Flow SVG vertical spacing (`294px → 250px`, `380px → 324px` with 3–4 active branches) and card padding without reducing node font sizes.
+- Zero-load SPAN groups now render as `0 W` instead of `0.00 kW` for compact alignment.
+
 ## [1.3.0] - 2026-12-21
 
 ### Added
