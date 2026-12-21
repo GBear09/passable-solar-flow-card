@@ -5,6 +5,12 @@ All notable changes to **Passable Solar Flow Card** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-21
+
+### Changed
+- **Expected-Now Solar kW in Solar Node**: Moved `solar_forecast_now_entity` (`~0.77`) next to the live kW reading inside the **Solar** node so actual vs. expected power are compared side by side (automatically hidden when expected output is below `0.01 kW`).
+- **Tomorrow Corner Tile**: Simplified the top-right **Tomorrow** forecast tile sub-label to `Est. yield` so it only shows tomorrow's data.
+
 ## [1.4.0] - 2026-12-21
 
 ### Added

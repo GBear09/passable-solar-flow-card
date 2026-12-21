@@ -1,6 +1,6 @@
 /**
  * Passable Solar Flow Card
- * Version: 1.4.0
+ * Version: 1.4.1
  * GitHub: https://github.com/GBear09/passable-solar-flow-card
  *
  * Ultra-low-CPU Material 3 Expressive power flow card for Home Assistant.
@@ -10,7 +10,7 @@
  * daily net cost/credit, self-powered percentage, and off-grid backup estimates.
  */
 
-const CARD_VERSION = "1.4.0";
+const CARD_VERSION = "1.4.1";
 
 const LitElement = Object.getPrototypeOf(
   customElements.get("ha-panel-lovelace") ||
@@ -1080,7 +1080,7 @@ class PassableSolarFlowCard extends LitElement {
     const fcTodayOk = showInlineForecast && m.forecastTodayKwh !== null && m.forecastTodayKwh > 0;
     const fcGen = m.solarTodayKwh ?? 0;
     const fcPct = fcTodayOk ? Math.max(0, Math.min(100, Math.round((fcGen / m.forecastTodayKwh) * 100))) : 0;
-    const fcRightOk = showInlineForecast && (m.forecastTomorrowKwh !== null || m.forecastNowKw !== null);
+    const fcRightOk = showInlineForecast && m.forecastTomorrowKwh !== null;
 
     // Strictly orient every SVG line from SOURCE -> SINK so negative dashoffset matches the arrow!
     const gridLine = m.offGrid
@@ -1186,27 +1186,16 @@ class PassableSolarFlowCard extends LitElement {
               <button
                 type="button"
                 class="corner-node corner-forecast-tomorrow"
-                title="${m.forecastTomorrowKwh !== null ? `Tomorrow's Forecast: ${m.forecastTomorrowKwh.toFixed(1)} kWh` : `Expected now: ${m.forecastNowKw.toFixed(2)} kW`}"
-                @click=${() => this._openSolarForecastModal(m.forecastTomorrowKwh !== null ? "tomorrow" : "today")}
+                title="Tomorrow's Forecast: ${m.forecastTomorrowKwh.toFixed(1)} kWh"
+                @click=${() => this._openSolarForecastModal("tomorrow")}
               >
                 <ha-ripple></ha-ripple>
-                ${m.forecastTomorrowKwh !== null
-                  ? html`
-                      <div class="corner-head">
-                        <span class="corner-label">Tomorrow</span>
-                        <ha-icon class="corner-icon" icon="mdi:weather-sunny"></ha-icon>
-                      </div>
-                      <div class="corner-val tabular">${m.forecastTomorrowKwh.toFixed(1)}<span class="corner-unit"> kWh</span></div>
-                      <div class="corner-sub tabular">${m.forecastNowKw !== null ? `Now ~${m.forecastNowKw.toFixed(2)} kW` : "Forecast"}</div>
-                    `
-                  : html`
-                      <div class="corner-head">
-                        <span class="corner-label">Exp Now</span>
-                        <ha-icon class="corner-icon" icon="mdi:weather-sunny"></ha-icon>
-                      </div>
-                      <div class="corner-val tabular">${m.forecastNowKw.toFixed(2)}<span class="corner-unit"> kW</span></div>
-                      <div class="corner-sub">Expected</div>
-                    `}
+                <div class="corner-head">
+                  <span class="corner-label">Tomorrow</span>
+                  <ha-icon class="corner-icon" icon="mdi:weather-sunny"></ha-icon>
+                </div>
+                <div class="corner-val tabular">${m.forecastTomorrowKwh.toFixed(1)}<span class="corner-unit"> kWh</span></div>
+                <div class="corner-sub">Est. yield</div>
               </button>
             `
           : ""}
@@ -1225,7 +1214,12 @@ class PassableSolarFlowCard extends LitElement {
             <span class="node-label solar-text"><ha-icon icon="mdi:solar-power-variant"></ha-icon>Solar</span>
             ${m.solarPctCap !== null ? html`<span class="node-meta tabular">${m.solarPctCap}%</span>` : ""}
           </div>
-          <div class="node-value tabular">${_fmtKw(m.solarKw, false, dec)}</div>
+          <div class="node-value-row tabular">
+            <span class="node-value">${_fmtKw(m.solarKw, false, dec)}</span>
+            ${m.forecastNowKw !== null && m.forecastNowKw >= 0.01
+              ? html`<span class="node-exp" title="Expected now: ${_fmtKw(m.forecastNowKw, false, dec)}">~${m.forecastNowKw.toFixed(dec)}</span>`
+              : ""}
+          </div>
           ${m.solarTodayKwh !== null
             ? html`<div class="node-sub tabular">${m.solarTodayKwh.toFixed(1)} kWh today</div>`
             : html`<div class="node-sub">${solarActive ? "Producing" : "Idle"}</div>`}
@@ -2302,6 +2296,25 @@ class PassableSolarFlowCard extends LitElement {
         line-height: 1.25;
         margin-top: 1px;
         color: var(--m3-on-surface);
+      }
+      .node-value-row {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 4px;
+        margin-top: 1px;
+        min-width: 0;
+      }
+      .node-value-row .node-value {
+        margin-top: 0;
+        white-space: nowrap;
+      }
+      .node-exp {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--m3-on-surface-variant);
+        white-space: nowrap;
+        flex-shrink: 0;
       }
       .node-sub {
         font-size: 11px;
