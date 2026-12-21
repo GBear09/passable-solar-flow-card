@@ -1,6 +1,6 @@
 {
   "name": "passable-solar-flow-card",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Passable Solar Flow Card - Ultra-low-CPU Material 3 Expressive power flow card for Home Assistant with directional Hub Flow, dynamic active appliance cards, SPAN load groups, solar forecast, and off-grid backup estimates.",
   "main": "passable-solar-flow-card.js",
   "repository": {

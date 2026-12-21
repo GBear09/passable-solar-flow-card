@@ -5,6 +5,15 @@ All notable changes to **Passable Solar Flow Card** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-21
+
+### Added
+- **Home Source-Mix Distribution Bar**: Added a live 3-segment proportional bar inside the **Home** node (`show_home_source_mix`, enabled by default) visualizing the exact share of power coming from **Solar** (amber), **Battery** (green), and **Grid** (blue), with an accessible tooltip showing percentages.
+- Added `Home source-mix bar` toggle to the visual UI editor.
+
+### Changed
+- Slightly increased **Home** node height (`72px → 78px`) and shifted branch connector y-coordinates (`250 → 253`, lower branches `314 → 320`) so the source-mix bar and daily kWh sub-label fit cleanly with zero clipping.
+
 ## [1.2.0] - 2026-12-21
 
 ### Added

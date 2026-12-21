@@ -1,6 +1,6 @@
 /**
  * Passable Solar Flow Card
- * Version: 1.2.0
+ * Version: 1.3.0
  * GitHub: https://github.com/GBear09/passable-solar-flow-card
  *
  * Ultra-low-CPU Material 3 Expressive power flow card for Home Assistant.
@@ -10,7 +10,7 @@
  * daily net cost/credit, self-powered percentage, and off-grid backup estimates.
  */
 
-const CARD_VERSION = "1.2.0";
+const CARD_VERSION = "1.3.0";
 
 const LitElement = Object.getPrototypeOf(
   customElements.get("ha-panel-lovelace") ||
@@ -201,6 +201,7 @@ class PassableSolarFlowCard extends LitElement {
       show_forecast: true,
       show_load_groups: true,
       show_active_appliances: true,
+      show_home_source_mix: true,
       show_nav_buttons: true,
       active_threshold_w: 150,
       max_active_appliances: 4,
@@ -296,6 +297,7 @@ class PassableSolarFlowCard extends LitElement {
       show_forecast: true,
       show_load_groups: true,
       show_active_appliances: true,
+      show_home_source_mix: true,
       show_nav_buttons: true,
       active_threshold_w: 150,
       max_active_appliances: 4,
@@ -518,6 +520,21 @@ class PassableSolarFlowCard extends LitElement {
         ? Math.round(Math.max(0, Math.min(100, ((homeKw - gridImportKw) / homeKw) * 100)))
         : 100;
 
+    // Live proportional source-mix feeding Home Load (Solar -> Battery -> Grid)
+    const solarToHome = Math.min(solarKw, homeKw);
+    const remAfterSolar = Math.max(0, homeKw - solarToHome);
+    const battToHome = Math.min(battDischargingKw, remAfterSolar);
+    const remAfterBatt = Math.max(0, remAfterSolar - battToHome);
+    const gridToHome = Math.min(gridImportKw, remAfterBatt);
+    const mixTotal = solarToHome + battToHome + gridToHome;
+    let sourceMix = { solarPct: 0, battPct: 0, gridPct: 0, hasData: false };
+    if (mixTotal > 0.005) {
+      const solarPct = Math.round((solarToHome / mixTotal) * 100);
+      const battPct = Math.round((battToHome / mixTotal) * 100);
+      const gridPct = Math.max(0, 100 - solarPct - battPct);
+      sourceMix = { solarPct, battPct, gridPct, hasData: true };
+    }
+
     return {
       solarKw,
       battChargingKw,
@@ -542,6 +559,7 @@ class PassableSolarFlowCard extends LitElement {
       homeTodayKwh,
       netDailyUsd,
       selfPoweredPct,
+      sourceMix,
     };
   }
 
@@ -1048,7 +1066,7 @@ class PassableSolarFlowCard extends LitElement {
     const branches = branchData.items;
     const bCount = branches.length;
     const hasLowerRow = bCount >= 3;
-    const stageHeight = hasLowerRow ? 374 : 288;
+    const stageHeight = hasLowerRow ? 380 : 294;
     const hasFlankers = bCount >= 1;
     const homeLeftEdge = hasFlankers ? 120 : 108;
     const homeRightEdge = hasFlankers ? 240 : 252;
@@ -1093,34 +1111,34 @@ class PassableSolarFlowCard extends LitElement {
           <!-- Active Load Branches (flipped automatically if accept_negative feeds Home) -->
           ${bCount >= 1
             ? branches[0].isFeedingHome
-              ? this._renderBusLine(92, 250, homeLeftEdge, 250, branches[0].kw, branchAccent(branches[0], 0), { x: 108, y: 250 }, "right", false, refKw)
-              : this._renderBusLine(homeLeftEdge, 250, 92, 250, branches[0].kw, branchAccent(branches[0], 0), { x: 104, y: 250 }, "left", false, refKw)
+              ? this._renderBusLine(92, 253, homeLeftEdge, 253, branches[0].kw, branchAccent(branches[0], 0), { x: 108, y: 253 }, "right", false, refKw)
+              : this._renderBusLine(homeLeftEdge, 253, 92, 253, branches[0].kw, branchAccent(branches[0], 0), { x: 104, y: 253 }, "left", false, refKw)
             : ""}
           ${bCount >= 2
             ? branches[1].isFeedingHome
-              ? this._renderBusLine(268, 250, homeRightEdge, 250, branches[1].kw, branchAccent(branches[1], 1), { x: 252, y: 250 }, "left", false, refKw)
-              : this._renderBusLine(homeRightEdge, 250, 268, 250, branches[1].kw, branchAccent(branches[1], 1), { x: 256, y: 250 }, "right", false, refKw)
+              ? this._renderBusLine(268, 253, homeRightEdge, 253, branches[1].kw, branchAccent(branches[1], 1), { x: 252, y: 253 }, "left", false, refKw)
+              : this._renderBusLine(homeRightEdge, 253, 268, 253, branches[1].kw, branchAccent(branches[1], 1), { x: 256, y: 253 }, "right", false, refKw)
             : ""}
           ${bCount === 3
             ? branches[2].isFeedingHome
-              ? this._renderBusLine(180, 314, 180, 286, branches[2].kw, branchAccent(branches[2], 2), { x: 180, y: 298 }, "up", false, refKw)
-              : this._renderBusLine(180, 286, 180, 314, branches[2].kw, branchAccent(branches[2], 2), { x: 180, y: 302 }, "down", false, refKw)
+              ? this._renderBusLine(180, 320, 180, 292, branches[2].kw, branchAccent(branches[2], 2), { x: 180, y: 304 }, "up", false, refKw)
+              : this._renderBusLine(180, 292, 180, 320, branches[2].kw, branchAccent(branches[2], 2), { x: 180, y: 307 }, "down", false, refKw)
             : ""}
           ${bCount >= 4
             ? svg`
                 ${this._renderBranchPath(
-                  branches[2].isFeedingHome ? "M 90 314 C 90 296, 160 304, 160 286" : "M 160 286 C 160 304, 90 296, 90 314",
+                  branches[2].isFeedingHome ? "M 90 320 C 90 302, 160 310, 160 292" : "M 160 292 C 160 310, 90 302, 90 320",
                   branches[2].kw,
                   branchAccent(branches[2], 2),
-                  { x: branches[2].isFeedingHome ? 160 : 90, y: branches[2].isFeedingHome ? 292 : 308 },
+                  { x: branches[2].isFeedingHome ? 160 : 90, y: branches[2].isFeedingHome ? 298 : 314 },
                   branches[2].isFeedingHome ? "up" : "down",
                   refKw
                 )}
                 ${this._renderBranchPath(
-                  branches[3].isFeedingHome ? "M 270 314 C 270 296, 200 304, 200 286" : "M 200 286 C 200 304, 270 296, 270 314",
+                  branches[3].isFeedingHome ? "M 270 320 C 270 302, 200 310, 200 292" : "M 200 292 C 200 310, 270 302, 270 320",
                   branches[3].kw,
                   branchAccent(branches[3], 3),
-                  { x: branches[3].isFeedingHome ? 200 : 270, y: branches[3].isFeedingHome ? 292 : 308 },
+                  { x: branches[3].isFeedingHome ? 200 : 270, y: branches[3].isFeedingHome ? 298 : 314 },
                   branches[3].isFeedingHome ? "up" : "down",
                   refKw
                 )}
@@ -1208,6 +1226,25 @@ class PassableSolarFlowCard extends LitElement {
               : ""}
           </div>
           <div class="node-value tabular">${_fmtKw(m.homeKw, false, dec)}</div>
+          ${c.show_home_source_mix !== false && m.sourceMix.hasData
+            ? html`
+                <div
+                  class="source-mix-bar"
+                  title="Home sources: Solar ${m.sourceMix.solarPct}% · Battery ${m.sourceMix.battPct}% · Grid ${m.sourceMix.gridPct}%"
+                  aria-label="Home source mix: Solar ${m.sourceMix.solarPct}%, Battery ${m.sourceMix.battPct}%, Grid ${m.sourceMix.gridPct}%"
+                >
+                  ${m.sourceMix.solarPct > 0
+                    ? html`<div class="source-mix-seg" style="width:${m.sourceMix.solarPct}%; background:var(--psfc-solar);"></div>`
+                    : ""}
+                  ${m.sourceMix.battPct > 0
+                    ? html`<div class="source-mix-seg" style="width:${m.sourceMix.battPct}%; background:var(--psfc-batt);"></div>`
+                    : ""}
+                  ${m.sourceMix.gridPct > 0
+                    ? html`<div class="source-mix-seg" style="width:${m.sourceMix.gridPct}%; background:var(--psfc-grid);"></div>`
+                    : ""}
+                </div>
+              `
+            : ""}
           ${hasFlankers && m.homeTodayKwh !== null
             ? html`<div class="node-sub tabular">${m.homeTodayKwh.toFixed(1)} kWh</div>`
             : ""}
@@ -1906,12 +1943,27 @@ class PassableSolarFlowCard extends LitElement {
         left: 50%;
         transform: translateX(-50%);
         width: 144px;
-        height: 72px;
+        height: 78px;
+        padding: 7px 10px;
         background: var(--psfc-home-bg);
       }
       .node-home.has-branches {
         width: 120px;
-        padding: 8px 9px;
+        padding: 7px 9px;
+      }
+      .source-mix-bar {
+        display: flex;
+        width: 100%;
+        height: 4px;
+        border-radius: var(--m3-radius-full);
+        background: var(--m3-surface-high);
+        overflow: hidden;
+        gap: 1px;
+        margin-top: 4px;
+      }
+      .source-mix-seg {
+        height: 100%;
+        transition: width var(--m3-effects-fast);
       }
       .node-home:hover {
         transform: translate(-50%, -1px);
@@ -1963,18 +2015,18 @@ class PassableSolarFlowCard extends LitElement {
       }
       .branch-left {
         left: 0;
-        top: 216px;
+        top: 219px;
         width: 92px;
         height: 68px;
       }
       .branch-right {
         right: 0;
-        top: 216px;
+        top: 219px;
         width: 92px;
         height: 68px;
       }
       .branch-bottom-center {
-        top: 314px;
+        top: 320px;
         left: 50%;
         transform: translateX(-50%);
         width: 152px;
@@ -1988,13 +2040,13 @@ class PassableSolarFlowCard extends LitElement {
       }
       .branch-bottom-left {
         left: 16px;
-        top: 314px;
+        top: 320px;
         width: 148px;
         height: 58px;
       }
       .branch-bottom-right {
         right: 16px;
-        top: 314px;
+        top: 320px;
         width: 148px;
         height: 58px;
       }
@@ -2445,6 +2497,7 @@ class PassableSolarFlowCard extends LitElement {
         .nav-btn,
         .group-chip,
         .mini-bar-fill,
+        .source-mix-seg,
         .branch-bar-fill,
         .dist-seg,
         .forecast-fill {
@@ -2604,6 +2657,7 @@ class PassableSolarFlowCardEditor extends LitElement {
             ${this._renderNumber("Min update interval (ms)", "min_update_interval_ms", 1000, 100)}
             <div class="toggle-grid">
               ${this._renderToggle("Dim idle nodes", "dim_idle_nodes", true)}
+              ${this._renderToggle("Home source-mix bar", "show_home_source_mix", true)}
               ${this._renderToggle("Self-powered %", "show_self_powered", true)}
               ${this._renderToggle("Net cost / credit", "show_cost", true)}
               ${this._renderToggle("Solar forecast", "show_forecast", true)}
