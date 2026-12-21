@@ -5,6 +5,14 @@ All notable changes to **Passable Solar Flow Card** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-21
+
+### Changed
+- **Active Load Branches off Home Load**: Removed the separate Active Loads row below the diagram and rendered active high-draw appliances directly as **directional SVG branches off the Home Load node** (inspired by `power-flow-card-plus` individual devices).
+  - Branches 1 & 2 flank Home Load (zero extra vertical height when 0–2 loads are active).
+  - Branches 3 & 4 smoothly expand downward with curved SVG paths oriented strictly Home → Appliance so arrowheads and optional CSS pulse animation always flow outward.
+  - Overflow count (`+N`) appears as a compact chip inside the Home Load header.
+
 ## [1.0.0] - 2026-12-21
 
 ### Added

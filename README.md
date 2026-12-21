@@ -9,7 +9,7 @@ An ultra-low-CPU, **Material 3 Expressive** power flow card for Home Assistant d
   - `animation_mode: static` (default): **0% idle CPU**, proportional stroke widths + crisp directional chevrons.
   - `animation_mode: pulse`: lightweight CSS-only `stroke-dashoffset` flow that pauses automatically when the tab is hidden (`document.hidden`) and disables under `prefers-reduced-motion: reduce`.
   - `shouldUpdate()` skips irrelevant `hass` state updates and throttles updates via `min_update_interval_ms` (default `1000`).
-- **Dynamic Active Appliances:** Compact 2-column M3 tonal mini-cards highlighting major appliances drawing above threshold (e.g., EV charger, induction range, dryer, HVAC, dishwasher, microwave), sorted descending by live draw with % of home load and optional SPAN circuit auto-discovery.
+- **Dynamic Active Load Branches:** Up to 4 high-draw appliances branch directly off the **Home Load** node as clickable M3 pills (no separate row!). Branches 1–2 flank Home with zero extra card height; branches 3–4 expand downward with curved directional SVG paths. Supports optional SPAN circuit auto-discovery.
 - **SPAN Load Groups Breakdown:** Stacked proportional bar and chips for custom groups plus automatically derived `Other / Base` load.
 - **Solar Forecast Progress:** Generated vs. forecast today, remaining today, expected now, and tomorrow estimate.
 - **Daily Net Cost / Credit & Self-Powered %:** Live estimate from utility import/export tariff sensors and daily energy counters.

@@ -1,6 +1,6 @@
 /**
  * Passable Solar Flow Card
- * Version: 1.0.0
+ * Version: 1.1.0
  * GitHub: https://github.com/GBear09/passable-solar-flow-card
  *
  * Ultra-low-CPU Material 3 Expressive power flow card for Home Assistant.
@@ -10,7 +10,7 @@
  * daily net cost/credit, self-powered percentage, and off-grid backup estimates.
  */
 
-const CARD_VERSION = "1.0.0";
+const CARD_VERSION = "1.1.0";
 
 const LitElement = Object.getPrototypeOf(
   customElements.get("ha-panel-lovelace") ||
@@ -610,6 +610,50 @@ class PassableSolarFlowCard extends LitElement {
     `;
   }
 
+  /**
+   * Renders a directional SVG curved branch path ALWAYS oriented from source -> sink.
+   * Negative stroke-dashoffset animates strictly along path direction (Home -> Appliance).
+   */
+  _renderBranchPath(d, kw, color, arrowPos, arrowDir) {
+    const active = kw >= 0.02;
+    const isPulse = active && this.config.animation_mode === "pulse" && !this._pageHidden;
+    const sw = Math.min(4.2, Math.max(2, _strokeWidth(kw) * 0.85)).toFixed(1);
+    const dur = _pulseDuration(kw);
+    return svg`
+      ${isPulse
+        ? svg`<path d="${d}" fill="none" stroke="${color}" stroke-width="${sw}"
+                    stroke-linecap="round" class="flow-pulse" style="--flow-dur: ${dur}s" />`
+        : svg`<path d="${d}" fill="none" stroke="${color}" stroke-width="${sw}"
+                    stroke-linecap="round" />`}
+      ${this._arrowPolygon(arrowPos.x, arrowPos.y, arrowDir, color)}
+    `;
+  }
+
+  _renderBranchNode(item, slotClass, accentColor) {
+    return html`
+      <button
+        type="button"
+        class="branch-node ${slotClass}"
+        style="--branch-accent: ${accentColor};"
+        title="${item.name} (${_fmtWatts(item.watts)} · ${item.sharePct}%)"
+        @click=${() => _fireMoreInfo(this, item.entity)}
+      >
+        <ha-ripple></ha-ripple>
+        <div class="branch-head">
+          <ha-icon class="branch-icon" icon="${item.icon}"></ha-icon>
+          <span class="branch-name">${item.name}</span>
+        </div>
+        <div class="branch-metrics">
+          <span class="branch-watts tabular">${_fmtWatts(item.watts)}</span>
+          <span class="branch-share tabular">${item.sharePct}%</span>
+        </div>
+        <div class="branch-bar">
+          <div class="branch-bar-fill" style="width:${item.sharePct}%;"></div>
+        </div>
+      </button>
+    `;
+  }
+
   _renderHubFlow(m) {
     const c = this.config;
     const solarActive = m.solarKw >= 0.02;
@@ -653,17 +697,30 @@ class PassableSolarFlowCard extends LitElement {
         ? "mdi:battery-medium"
         : "mdi:battery-high";
 
+    // Active appliance branches off the Home Load box
+    const branchData = c.show_active_appliances
+      ? this._computeActiveAppliances(m.homeKw)
+      : { items: [], overflow: 0, totalCount: 0 };
+    const branches = branchData.items;
+    const bCount = branches.length;
+    const hasLowerRow = bCount >= 3;
+    const stageHeight = hasLowerRow ? 356 : 274;
+    const hasFlankers = bCount >= 1;
+    const homeLeftEdge = hasFlankers ? 120 : 108;
+    const homeRightEdge = hasFlankers ? 240 : 252;
+    const branchAccent = (item, idx) => item.color || GROUP_FALLBACK_COLORS[idx % GROUP_FALLBACK_COLORS.length];
+
     // Strictly orient every SVG line from SOURCE -> SINK so negative dashoffset matches the arrow!
     const gridLine = m.offGrid
-      ? this._renderBusLine(114, 137, 180, 137, 0, "var(--m3-danger)", { x: 147, y: 137 }, "left", true)
+      ? this._renderBusLine(108, 134, 180, 134, 0, "var(--m3-danger)", { x: 144, y: 134 }, "left", true)
       : m.gridExportKw >= 0.02
-      ? this._renderBusLine(180, 137, 114, 137, m.gridExportKw, "var(--psfc-export)", { x: 145, y: 137 }, "left")
-      : this._renderBusLine(114, 137, 180, 137, m.gridImportKw, "var(--psfc-grid)", { x: 149, y: 137 }, "right");
+      ? this._renderBusLine(180, 134, 108, 134, m.gridExportKw, "var(--psfc-export)", { x: 140, y: 134 }, "left")
+      : this._renderBusLine(108, 134, 180, 134, m.gridImportKw, "var(--psfc-grid)", { x: 148, y: 134 }, "right");
 
     const battLine =
       m.battChargingKw >= 0.02
-        ? this._renderBusLine(180, 137, 246, 137, m.battChargingKw, "var(--psfc-batt)", { x: 215, y: 137 }, "right")
-        : this._renderBusLine(246, 137, 180, 137, m.battDischargingKw, "var(--psfc-solar)", { x: 211, y: 137 }, "left");
+        ? this._renderBusLine(180, 134, 252, 134, m.battChargingKw, "var(--psfc-batt)", { x: 218, y: 134 }, "right")
+        : this._renderBusLine(252, 134, 180, 134, m.battDischargingKw, "var(--psfc-solar)", { x: 214, y: 134 }, "left");
 
     const hubDotColor = m.offGrid
       ? "var(--m3-danger)"
@@ -672,14 +729,32 @@ class PassableSolarFlowCard extends LitElement {
       : "var(--m3-on-surface-variant)";
 
     return html`
-      <div class="hub-stage">
-        <svg class="hub-svg" viewBox="0 0 360 274" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
-          ${this._renderBusLine(180, 68, 180, 137, m.solarKw, "var(--psfc-solar)", { x: 180, y: 106 }, "down")}
+      <div class="hub-stage" style="height: ${stageHeight}px;">
+        <svg class="hub-svg" viewBox="0 0 360 ${stageHeight}" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+          ${this._renderBusLine(180, 68, 180, 134, m.solarKw, "var(--psfc-solar)", { x: 180, y: 102 }, "down")}
           ${gridLine}
           ${battLine}
-          ${this._renderBusLine(180, 137, 180, 206, m.homeKw, "var(--psfc-home)", { x: 180, y: 173 }, "down")}
-          <circle cx="180" cy="137" r="7" fill="var(--m3-surface-high)" stroke="var(--m3-outline-variant)" stroke-width="1.5" />
-          <circle cx="180" cy="137" r="2.8" fill="${hubDotColor}" />
+          ${this._renderBusLine(180, 134, 180, 204, m.homeKw, "var(--psfc-home)", { x: 180, y: 170 }, "down")}
+
+          <!-- Active Load Branches (strictly Home -> Appliance) -->
+          ${bCount >= 1
+            ? this._renderBusLine(homeLeftEdge, 237, 92, 237, branches[0].kw, branchAccent(branches[0], 0), { x: 104, y: 237 }, "left")
+            : ""}
+          ${bCount >= 2
+            ? this._renderBusLine(homeRightEdge, 237, 268, 237, branches[1].kw, branchAccent(branches[1], 1), { x: 256, y: 237 }, "right")
+            : ""}
+          ${bCount === 3
+            ? this._renderBusLine(180, 270, 180, 300, branches[2].kw, branchAccent(branches[2], 2), { x: 180, y: 287 }, "down")
+            : ""}
+          ${bCount >= 4
+            ? svg`
+                ${this._renderBranchPath("M 160 270 C 160 288, 90 280, 90 300", branches[2].kw, branchAccent(branches[2], 2), { x: 90, y: 294 }, "down")}
+                ${this._renderBranchPath("M 200 270 C 200 288, 270 280, 270 300", branches[3].kw, branchAccent(branches[3], 3), { x: 270, y: 294 }, "down")}
+              `
+            : ""}
+
+          <circle cx="180" cy="134" r="7" fill="var(--m3-surface-high)" stroke="var(--m3-outline-variant)" stroke-width="1.5" />
+          <circle cx="180" cy="134" r="2.8" fill="${hubDotColor}" />
         </svg>
 
         <!-- Solar Node (Top) -->
@@ -699,7 +774,7 @@ class PassableSolarFlowCard extends LitElement {
             : html`<div class="node-sub">${solarActive ? "Producing" : "Idle"}</div>`}
         </button>
 
-        <!-- Grid Node (Left) -->
+        <!-- Grid Node (Middle-Left) -->
         <button
           type="button"
           class="flow-node node-grid ${m.offGrid ? "is-danger" : m.gridExportKw >= 0.02 ? "is-export" : gridActive ? "is-active" : ""}"
@@ -713,7 +788,7 @@ class PassableSolarFlowCard extends LitElement {
           <div class="node-sub">${gridLabel}</div>
         </button>
 
-        <!-- Battery Node (Right) -->
+        <!-- Battery Node (Middle-Right) -->
         <button
           type="button"
           class="flow-node node-battery ${battActive ? (m.battChargingKw >= 0.02 ? "is-charging" : "is-discharging") : ""}"
@@ -731,72 +806,37 @@ class PassableSolarFlowCard extends LitElement {
           <div class="node-sub tabular">${battLabel}</div>
         </button>
 
-        <!-- Home Node (Bottom) -->
+        <!-- Home Node (Bottom-Center) -->
         <button
           type="button"
-          class="flow-node node-home ${homeActive ? "is-active" : ""}"
+          class="flow-node node-home ${homeActive ? "is-active" : ""} ${hasFlankers ? "has-branches" : ""}"
           @click=${() => this._handleNodeTap(c.home_power_entity, c.home_navigation_path)}
         >
           <ha-ripple></ha-ripple>
           <div class="node-head">
-            <span class="node-label home-text"><ha-icon icon="mdi:home-lightning-bolt"></ha-icon>Home Load</span>
-            ${m.homeTodayKwh !== null ? html`<span class="node-meta tabular">${m.homeTodayKwh.toFixed(1)} kWh</span>` : ""}
+            <span class="node-label home-text"><ha-icon icon="mdi:home-lightning-bolt"></ha-icon>${hasFlankers ? "Home" : "Home Load"}</span>
+            ${branchData.overflow > 0
+              ? html`<span class="overflow-chip tabular">+${branchData.overflow}</span>`
+              : !hasFlankers && m.homeTodayKwh !== null
+              ? html`<span class="node-meta tabular">${m.homeTodayKwh.toFixed(1)} kWh</span>`
+              : ""}
           </div>
           <div class="node-value tabular">${_fmtKw(m.homeKw)}</div>
+          ${hasFlankers && m.homeTodayKwh !== null
+            ? html`<div class="node-sub tabular">${m.homeTodayKwh.toFixed(1)} kWh</div>`
+            : ""}
         </button>
-      </div>
-    `;
-  }
 
-  _renderActiveAppliances(homeKw) {
-    if (!this.config.show_active_appliances) return "";
-    const { items, overflow } = this._computeActiveAppliances(homeKw);
-    if (items.length === 0) {
-      if (this.config.idle_appliances_mode === "hide") return "";
-      return html`
-        <div class="section-block">
-          <div class="idle-appliance-row">
-            <ha-icon icon="mdi:power-sleep"></ha-icon>
-            <span>Major appliances idle · Load <strong class="tabular">${_fmtKw(homeKw, true)}</strong></span>
-          </div>
-        </div>
-      `;
-    }
-
-    return html`
-      <div class="section-block">
-        <div class="section-head">
-          <span class="section-title">Active Loads</span>
-          ${overflow > 0
-            ? html`<span class="count-pill tabular">+${overflow} more</span>`
-            : html`<span class="section-meta tabular">${items.length} active</span>`}
-        </div>
-        <div class="appliance-grid">
-          ${items.map(
-            (item) => html`
-              <button
-                type="button"
-                class="appliance-tile"
-                @click=${() => _fireMoreInfo(this, item.entity)}
-              >
-                <ha-ripple></ha-ripple>
-                <div class="appliance-top">
-                  <span class="appliance-icon" style="${item.color ? `color:${item.color}; background:color-mix(in srgb, ${item.color} 15%, transparent);` : ""}">
-                    <ha-icon icon="${item.icon}"></ha-icon>
-                  </span>
-                  <span class="appliance-name">${item.name}</span>
-                </div>
-                <div class="appliance-metrics">
-                  <span class="appliance-watts tabular">${_fmtWatts(item.watts)}</span>
-                  <span class="appliance-share tabular">${item.sharePct}%</span>
-                </div>
-                <div class="mini-bar">
-                  <div class="mini-bar-fill" style="width:${item.sharePct}%; background:${item.color || "var(--psfc-home)"};"></div>
-                </div>
-              </button>
+        <!-- Active Load Branch Nodes -->
+        ${bCount >= 1 ? this._renderBranchNode(branches[0], "branch-left", branchAccent(branches[0], 0)) : ""}
+        ${bCount >= 2 ? this._renderBranchNode(branches[1], "branch-right", branchAccent(branches[1], 1)) : ""}
+        ${bCount === 3 ? this._renderBranchNode(branches[2], "branch-bottom-center", branchAccent(branches[2], 2)) : ""}
+        ${bCount >= 4
+          ? html`
+              ${this._renderBranchNode(branches[2], "branch-bottom-left", branchAccent(branches[2], 2))}
+              ${this._renderBranchNode(branches[3], "branch-bottom-right", branchAccent(branches[3], 3))}
             `
-          )}
-        </div>
+          : ""}
       </div>
     `;
   }
@@ -938,11 +978,8 @@ class PassableSolarFlowCard extends LitElement {
               `
             : ""}
 
-          <!-- Directional Hub Flow SVG Diagram -->
+          <!-- Directional Hub Flow SVG Diagram (with active load branches off Home) -->
           ${this._renderHubFlow(m)}
-
-          <!-- Dynamic Active Appliances -->
-          ${this._renderActiveAppliances(m.homeKw)}
 
           <!-- SPAN Load Groups Distribution -->
           ${this._renderLoadGroups(m.homeKw)}
@@ -1157,7 +1194,8 @@ class PassableSolarFlowCard extends LitElement {
       .hub-stage {
         position: relative;
         width: 100%;
-        height: 274px;
+        max-width: 360px;
+        margin: 0 auto;
         user-select: none;
       }
       .hub-svg {
@@ -1201,6 +1239,7 @@ class PassableSolarFlowCard extends LitElement {
         left: 50%;
         transform: translateX(-50%);
         width: 138px;
+        height: 68px;
         background: var(--psfc-solar-bg);
       }
       .node-solar:hover {
@@ -1215,16 +1254,16 @@ class PassableSolarFlowCard extends LitElement {
 
       .node-grid {
         left: 0;
-        top: 50%;
-        transform: translateY(-50%);
-        width: 112px;
+        top: 100px;
+        width: 108px;
+        height: 68px;
         background: var(--psfc-grid-bg);
       }
       .node-grid:hover {
-        transform: translateY(calc(-50% - 1px));
+        transform: translateY(-1px);
       }
       .node-grid:active {
-        transform: translateY(-50%) scale(0.97);
+        transform: scale(0.97);
       }
       .node-grid.is-active {
         border-color: color-mix(in srgb, var(--psfc-grid) 65%, transparent);
@@ -1240,16 +1279,16 @@ class PassableSolarFlowCard extends LitElement {
 
       .node-battery {
         right: 0;
-        top: 50%;
-        transform: translateY(-50%);
-        width: 112px;
+        top: 100px;
+        width: 108px;
+        height: 68px;
         background: var(--psfc-batt-bg);
       }
       .node-battery:hover {
-        transform: translateY(calc(-50% - 1px));
+        transform: translateY(-1px);
       }
       .node-battery:active {
-        transform: translateY(-50%) scale(0.97);
+        transform: scale(0.97);
       }
       .node-battery.is-charging {
         border-color: color-mix(in srgb, var(--psfc-batt) 65%, transparent);
@@ -1260,11 +1299,16 @@ class PassableSolarFlowCard extends LitElement {
       }
 
       .node-home {
-        bottom: 0;
+        top: 204px;
         left: 50%;
         transform: translateX(-50%);
-        width: 150px;
+        width: 144px;
+        height: 66px;
         background: var(--psfc-home-bg);
+      }
+      .node-home.has-branches {
+        width: 120px;
+        padding: 7px 9px;
       }
       .node-home:hover {
         transform: translate(-50%, -1px);
@@ -1274,6 +1318,124 @@ class PassableSolarFlowCard extends LitElement {
       }
       .node-home.is-active {
         border-color: color-mix(in srgb, var(--psfc-home) 65%, transparent);
+      }
+      .overflow-chip {
+        font-size: 11px;
+        font-weight: 700;
+        padding: 0 5px;
+        border-radius: var(--m3-radius-full);
+        background: var(--m3-surface-high);
+        color: var(--m3-on-surface-variant);
+      }
+
+      /* Active Load Branch Nodes */
+      .branch-node {
+        position: absolute;
+        overflow: hidden;
+        border-radius: var(--m3-radius-md);
+        border: 1px solid color-mix(in srgb, var(--branch-accent, var(--psfc-home)) 55%, var(--m3-outline-variant));
+        background: color-mix(in srgb, var(--branch-accent, var(--psfc-home)) 11%, var(--m3-surface-low));
+        padding: 6px 8px;
+        text-align: left;
+        cursor: pointer;
+        box-sizing: border-box;
+        display: flex;
+        flex-direction: column;
+        justify-content: space-between;
+        transition: transform var(--m3-spatial-fast), background var(--m3-effects-fast);
+      }
+      .branch-node:hover {
+        transform: translateY(-1px);
+        background: color-mix(in srgb, var(--branch-accent, var(--psfc-home)) 17%, var(--m3-surface-low));
+      }
+      .branch-node:active {
+        transform: scale(0.96);
+      }
+      .branch-left {
+        left: 0;
+        top: 207px;
+        width: 92px;
+        height: 60px;
+      }
+      .branch-right {
+        right: 0;
+        top: 207px;
+        width: 92px;
+        height: 60px;
+      }
+      .branch-bottom-center {
+        top: 300px;
+        left: 50%;
+        transform: translateX(-50%);
+        width: 150px;
+        height: 54px;
+      }
+      .branch-bottom-center:hover {
+        transform: translate(-50%, -1px);
+      }
+      .branch-bottom-center:active {
+        transform: translateX(-50%) scale(0.96);
+      }
+      .branch-bottom-left {
+        left: 16px;
+        top: 300px;
+        width: 148px;
+        height: 54px;
+      }
+      .branch-bottom-right {
+        right: 16px;
+        top: 300px;
+        width: 148px;
+        height: 54px;
+      }
+      .branch-head {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        min-width: 0;
+      }
+      .branch-icon {
+        --mdc-icon-size: 13px;
+        color: var(--branch-accent, var(--psfc-home));
+        flex-shrink: 0;
+      }
+      .branch-name {
+        font-size: 11px;
+        font-weight: 600;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        color: var(--m3-on-surface);
+      }
+      .branch-metrics {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 4px;
+      }
+      .branch-watts {
+        font-size: 12px;
+        font-weight: 700;
+        color: var(--m3-on-surface);
+        white-space: nowrap;
+      }
+      .branch-share {
+        font-size: 11px;
+        font-weight: 600;
+        color: var(--m3-on-surface-variant);
+      }
+      .branch-bar {
+        width: 100%;
+        height: 3px;
+        border-radius: var(--m3-radius-full);
+        background: var(--m3-surface-high);
+        overflow: hidden;
+      }
+      .branch-bar-fill {
+        height: 100%;
+        border-radius: var(--m3-radius-full);
+        background: var(--branch-accent, var(--psfc-home));
+        transition: width var(--m3-effects-fast);
       }
 
       .node-head {
@@ -1361,103 +1523,6 @@ class PassableSolarFlowCard extends LitElement {
         font-weight: 600;
         color: var(--m3-on-surface);
       }
-      .count-pill {
-        font-size: 11px;
-        font-weight: 700;
-        padding: 1px 7px;
-        border-radius: var(--m3-radius-full);
-        background: var(--m3-surface-high);
-        color: var(--m3-on-surface-variant);
-      }
-
-      /* Dynamic Active Appliances */
-      .idle-appliance-row {
-        display: flex;
-        align-items: center;
-        gap: 8px;
-        padding: 8px 12px;
-        border-radius: var(--m3-radius-md);
-        background: var(--m3-surface);
-        color: var(--m3-on-surface-variant);
-        font-size: 12px;
-      }
-      .idle-appliance-row ha-icon {
-        --mdc-icon-size: 16px;
-        flex-shrink: 0;
-      }
-      .idle-appliance-row strong {
-        color: var(--m3-on-surface);
-      }
-      .appliance-grid {
-        display: grid;
-        grid-template-columns: repeat(2, minmax(0, 1fr));
-        gap: 8px;
-      }
-      .appliance-tile {
-        position: relative;
-        overflow: hidden;
-        border: 1px solid color-mix(in srgb, var(--m3-outline-variant) 55%, transparent);
-        border-radius: var(--m3-radius-md);
-        background: var(--m3-surface);
-        padding: 8px 10px;
-        text-align: left;
-        cursor: pointer;
-        display: flex;
-        flex-direction: column;
-        gap: 4px;
-        transition: background var(--m3-effects-fast), transform var(--m3-spatial-fast);
-      }
-      .appliance-tile:hover {
-        background: var(--m3-surface-high);
-      }
-      .appliance-tile:active {
-        transform: scale(0.97);
-      }
-      .appliance-top {
-        display: flex;
-        align-items: center;
-        gap: 6px;
-        min-width: 0;
-      }
-      .appliance-icon {
-        width: 22px;
-        height: 22px;
-        border-radius: var(--m3-radius-full);
-        background: color-mix(in srgb, var(--psfc-home) 14%, transparent);
-        color: var(--psfc-home);
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        flex-shrink: 0;
-      }
-      .appliance-icon ha-icon {
-        --mdc-icon-size: 13px;
-      }
-      .appliance-name {
-        font-size: 12px;
-        font-weight: 600;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        color: var(--m3-on-surface);
-      }
-      .appliance-metrics {
-        display: flex;
-        align-items: baseline;
-        justify-content: space-between;
-        gap: 4px;
-      }
-      .appliance-watts {
-        font-size: 13px;
-        font-weight: 700;
-        color: var(--m3-on-surface);
-      }
-      .appliance-share {
-        font-size: 11px;
-        font-weight: 600;
-        color: var(--m3-on-surface-variant);
-      }
-
       /* Load Groups */
       .dist-bar {
         display: flex;
@@ -1557,10 +1622,11 @@ class PassableSolarFlowCard extends LitElement {
           stroke-dasharray: none !important;
         }
         .flow-node,
+        .branch-node,
         .nav-btn,
-        .appliance-tile,
         .group-chip,
         .mini-bar-fill,
+        .branch-bar-fill,
         .dist-seg,
         .forecast-fill {
           transition: none !important;
