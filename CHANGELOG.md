@@ -5,6 +5,20 @@ All notable changes to **Passable Solar Flow Card** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-21
+
+### Added
+- **Solar Forecast vs. Actual Progress Modal**: Tapping the Solar node opens a Helios-style interactive SVG chart comparing Forecast (dashed amber) against Actual today production (filled amber curve), with sunrise/sunset night-band shading, Today/Tomorrow toggle, hover/tap readout, pace vs. forecast percentage, and quick link to Solar Stats.
+- **Per-Branch `secondary_info` & Conditional Visibility**: Active load branches now support `secondary_info` (entity/attribute, e.g. EV battery %, HVAC temp), `visibility` conditions (`state` / `numeric_state`), `display_zero`, and `accept_negative` (bidirectional flow into Home for future V2H).
+- **Noise Tolerance Thresholds**: Configurable `solar_tolerance_w`, `grid_tolerance_w`, `battery_tolerance_w`, and `home_tolerance_w` filter CT/inverter jitter.
+- **Idle Line Modes & Node Dimming**: `idle_line_mode` (`hide` | `dashed` | `muted`, default `hide`) and `dim_idle_nodes` (default `true`) keep the focus on active flows.
+- **Relative Flow Speed Scaling & Decimals**: `flow_rate_model` (`relative` | `linear`, default `relative`) scales CSS pulse speed based on live power balance; `kilo_decimals` controls kW precision.
+- **Configurable `tap_action` / `hold_action` per Node** and optional future-ready `auxiliary` header pill.
+
+### Fixed
+- **Excluded Redundant SPAN Aggregates**: Added `site_power`, `power_flow`, and `meter_power` to default SPAN auto-discovery exclusions so `Site` no longer duplicates `Home Load`.
+- **PW3 Bottom Label Clipping**: Increased node heights (`Solar: 74px`, `Grid/Battery: 76px`, `Home: 72px`, side branches `68px`) with adjusted SVG bus coordinates so `Charging` / `Discharging` labels never clip.
+
 ## [1.1.0] - 2026-12-21
 
 ### Changed

@@ -1,6 +1,6 @@
 /**
  * Passable Solar Flow Card
- * Version: 1.1.0
+ * Version: 1.2.0
  * GitHub: https://github.com/GBear09/passable-solar-flow-card
  *
  * Ultra-low-CPU Material 3 Expressive power flow card for Home Assistant.
@@ -10,7 +10,7 @@
  * daily net cost/credit, self-powered percentage, and off-grid backup estimates.
  */
 
-const CARD_VERSION = "1.1.0";
+const CARD_VERSION = "1.2.0";
 
 const LitElement = Object.getPrototypeOf(
   customElements.get("ha-panel-lovelace") ||
@@ -38,9 +38,12 @@ console.info(
 
 const DEFAULT_EXCLUDE_PATTERNS = [
   "current_power",
+  "site_power",
   "grid_power",
   "battery",
   "pv_power",
+  "power_flow",
+  "meter_power",
   "feed_through",
   "main_meter",
   "total",
@@ -87,18 +90,20 @@ function _toNum(stateObj, fallback = 0) {
   return Number(stateObj.state);
 }
 
-function _fmtKw(kw, preferWattsBelowOne = false) {
+function _fmtKw(kw, preferWattsBelowOne = false, kiloDecimals = 2) {
   const abs = Math.abs(kw);
+  const d = Math.max(0, Math.min(3, Number.isFinite(Number(kiloDecimals)) ? Number(kiloDecimals) : 2));
   if (preferWattsBelowOne && abs > 0.0005 && abs < 1) {
     return `${Math.round(kw * 1000)} W`;
   }
-  if (abs < 0.005) return "0.00 kW";
-  return `${kw.toFixed(2)} kW`;
+  if (abs < 0.005) return `${(0).toFixed(d)} kW`;
+  return `${kw.toFixed(d)} kW`;
 }
 
-function _fmtWatts(watts) {
+function _fmtWatts(watts, kiloDecimals = 2) {
   const abs = Math.abs(watts);
-  if (abs >= 1000) return `${(watts / 1000).toFixed(2)} kW`;
+  const d = Math.max(0, Math.min(3, Number.isFinite(Number(kiloDecimals)) ? Number(kiloDecimals) : 2));
+  if (abs >= 1000) return `${(watts / 1000).toFixed(d)} kW`;
   return `${Math.round(watts)} W`;
 }
 
@@ -107,8 +112,34 @@ function _strokeWidth(kw) {
   return Math.min(5.5, Math.max(2, 1.8 + kw * 0.6));
 }
 
-function _pulseDuration(kw) {
-  return Math.max(0.7, Math.min(2.2, 2.1 - kw * 0.22)).toFixed(2);
+function _pulseDuration(kw, cfg = {}, refKw = null) {
+  const minRate = Math.max(0.35, Number(cfg.min_flow_rate ?? 0.65));
+  const maxRate = Math.max(minRate + 0.1, Number(cfg.max_flow_rate ?? 2.6));
+  const model = cfg.flow_rate_model || "relative";
+  let ratio = 0;
+  if (model === "relative" && refKw && refKw > 0.05) {
+    ratio = Math.max(0, Math.min(1, kw / refKw));
+  } else {
+    const maxExp = Math.max(0.5, Number(cfg.max_expected_kw ?? 8.74));
+    ratio = Math.max(0, Math.min(1, kw / maxExp));
+  }
+  return (maxRate - ratio * (maxRate - minRate)).toFixed(2);
+}
+
+function _fmtHourLabel(h) {
+  const hr = ((Math.round(h) % 24) + 24) % 24;
+  if (hr === 0) return "12 AM";
+  if (hr === 12) return "12 PM";
+  return hr < 12 ? `${hr} AM` : `${hr - 12} PM`;
+}
+
+function _fmtTimeFromHour(h) {
+  const totalMin = Math.max(0, Math.min(1439, Math.round(h * 60)));
+  const hh = Math.floor(totalMin / 60);
+  const mm = totalMin % 60;
+  const period = hh < 12 ? "AM" : "PM";
+  const h12 = hh % 12 === 0 ? 12 : hh % 12;
+  return `${h12}:${String(mm).padStart(2, "0")} ${period}`;
 }
 
 function _cleanSpanName(entityId, keyword, stateObj) {
@@ -185,6 +216,12 @@ class PassableSolarFlowCard extends LitElement {
       hass: {},
       config: {},
       _pageHidden: { state: true },
+      _forecastModalOpen: { state: true },
+      _forecastLoading: { state: true },
+      _forecastError: { state: true },
+      _forecastData: { state: true },
+      _forecastHoverIdx: { state: true },
+      _forecastDay: { state: true },
     };
   }
 
@@ -194,8 +231,21 @@ class PassableSolarFlowCard extends LitElement {
     this._lastRenderTs = 0;
     this._trackedEntities = [];
     this._prevSnapshots = new Map();
+    this._forecastModalOpen = false;
+    this._forecastLoading = false;
+    this._forecastError = null;
+    this._forecastData = null;
+    this._forecastHoverIdx = null;
+    this._forecastDay = "today";
+    this._holdTimer = null;
+    this._holdTriggered = false;
     this._onVisibilityChange = () => {
       this._pageHidden = document.hidden;
+    };
+    this._onKeyDown = (ev) => {
+      if (ev.key === "Escape" && this._forecastModalOpen) {
+        this._closeSolarForecastModal();
+      }
     };
   }
 
@@ -203,6 +253,7 @@ class PassableSolarFlowCard extends LitElement {
     super.connectedCallback();
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this._onVisibilityChange);
+      window.addEventListener("keydown", this._onKeyDown);
     }
   }
 
@@ -210,6 +261,11 @@ class PassableSolarFlowCard extends LitElement {
     super.disconnectedCallback();
     if (typeof document !== "undefined") {
       document.removeEventListener("visibilitychange", this._onVisibilityChange);
+      window.removeEventListener("keydown", this._onKeyDown);
+    }
+    if (this._holdTimer) {
+      clearTimeout(this._holdTimer);
+      this._holdTimer = null;
     }
   }
 
@@ -220,6 +276,17 @@ class PassableSolarFlowCard extends LitElement {
     this.config = {
       title: "Energy Flow",
       animation_mode: "static",
+      flow_rate_model: "relative",
+      min_flow_rate: 0.65,
+      max_flow_rate: 2.6,
+      max_expected_kw: 8.74,
+      kilo_decimals: 2,
+      idle_line_mode: "hide",
+      dim_idle_nodes: true,
+      solar_tolerance_w: 20,
+      grid_tolerance_w: 25,
+      battery_tolerance_w: 25,
+      home_tolerance_w: 10,
       min_update_interval_ms: 1000,
       battery_capacity_kwh: 13.5,
       battery_invert_sign: false,
@@ -294,7 +361,18 @@ class PassableSolarFlowCard extends LitElement {
       for (const e of a.entities || []) {
         if (e) set.add(e);
       }
+      if (typeof a.secondary_info === "string" && a.secondary_info) {
+        set.add(a.secondary_info);
+      } else if (a.secondary_info?.entity) {
+        set.add(a.secondary_info.entity);
+      }
+      for (const cond of a.visibility || []) {
+        const ce = cond.entity || cond.entity_id;
+        if (ce) set.add(ce);
+      }
     }
+    if (c.auxiliary?.entity) set.add(c.auxiliary.entity);
+    set.add("sun.sun");
     return Array.from(set);
   }
 
@@ -334,7 +412,16 @@ class PassableSolarFlowCard extends LitElement {
   }
 
   shouldUpdate(changedProperties) {
-    if (changedProperties.has("config") || changedProperties.has("_pageHidden")) {
+    if (
+      changedProperties.has("config") ||
+      changedProperties.has("_pageHidden") ||
+      changedProperties.has("_forecastModalOpen") ||
+      changedProperties.has("_forecastLoading") ||
+      changedProperties.has("_forecastError") ||
+      changedProperties.has("_forecastData") ||
+      changedProperties.has("_forecastHoverIdx") ||
+      changedProperties.has("_forecastDay")
+    ) {
       this._lastRenderTs = Date.now();
       return true;
     }
@@ -370,25 +457,34 @@ class PassableSolarFlowCard extends LitElement {
 
   _computeMetrics() {
     const c = this.config;
-    const solarKw = Math.max(0, _toKw(this._getState(c.solar_power_entity)));
+    const solarTolKw = Math.max(0, Number(c.solar_tolerance_w ?? 20)) / 1000;
+    const gridTolKw = Math.max(0, Number(c.grid_tolerance_w ?? 25)) / 1000;
+    const battTolKw = Math.max(0, Number(c.battery_tolerance_w ?? 25)) / 1000;
+    const homeTolKw = Math.max(0, Number(c.home_tolerance_w ?? 10)) / 1000;
+
+    let solarKw = Math.max(0, _toKw(this._getState(c.solar_power_entity)));
+    if (solarKw < solarTolKw) solarKw = 0;
 
     // Powerwall convention default: negative = charging, positive = discharging
     let rawBattKw = _toKw(this._getState(c.battery_power_entity));
     if (c.battery_invert_sign) rawBattKw = -rawBattKw;
-    const battChargingKw = rawBattKw < -0.005 ? Math.abs(rawBattKw) : 0;
-    const battDischargingKw = rawBattKw > 0.005 ? rawBattKw : 0;
+    if (Math.abs(rawBattKw) < battTolKw) rawBattKw = 0;
+    const battChargingKw = rawBattKw < 0 ? Math.abs(rawBattKw) : 0;
+    const battDischargingKw = rawBattKw > 0 ? rawBattKw : 0;
 
     // Grid convention default: negative = exporting, positive = importing
     let rawGridKw = _toKw(this._getState(c.grid_power_entity));
     if (c.grid_invert_sign) rawGridKw = -rawGridKw;
+    if (Math.abs(rawGridKw) < gridTolKw) rawGridKw = 0;
     const offGrid = this._isOffGrid();
-    const gridImportKw = !offGrid && rawGridKw > 0.005 ? rawGridKw : 0;
-    const gridExportKw = !offGrid && rawGridKw < -0.005 ? Math.abs(rawGridKw) : 0;
+    const gridImportKw = !offGrid && rawGridKw > 0 ? rawGridKw : 0;
+    const gridExportKw = !offGrid && rawGridKw < 0 ? Math.abs(rawGridKw) : 0;
 
     const homeEntityState = this._getState(c.home_power_entity);
     let homeKw = homeEntityState
       ? Math.max(0, _toKw(homeEntityState))
       : Math.max(0, solarKw + battDischargingKw - battChargingKw + gridImportKw - gridExportKw);
+    if (homeKw < homeTolKw) homeKw = 0;
 
     const soc = Math.max(0, Math.min(100, _toNum(this._getState(c.battery_soc_entity), 0)));
     const reservePct = Math.max(0, Math.min(100, _toNum(this._getState(c.battery_reserve_entity), 10)));
@@ -490,6 +586,47 @@ class PassableSolarFlowCard extends LitElement {
     return { groups, total, otherKw };
   }
 
+  _checkVisibility(conditions) {
+    if (!Array.isArray(conditions) || conditions.length === 0) return true;
+    for (const cond of conditions) {
+      const entityId = cond.entity || cond.entity_id;
+      if (!entityId) continue;
+      const st = this._getState(entityId);
+      if (!st) return false;
+      if (cond.condition === "numeric_state") {
+        const num = Number(st.state);
+        if (!Number.isFinite(num)) return false;
+        if (cond.above !== undefined && !(num > Number(cond.above))) return false;
+        if (cond.below !== undefined && !(num < Number(cond.below))) return false;
+      } else if (cond.condition === "state") {
+        const expected = Array.isArray(cond.state) ? cond.state.map(String) : [String(cond.state)];
+        if (!expected.includes(String(st.state))) return false;
+      }
+    }
+    return true;
+  }
+
+  _formatSecondaryInfo(secCfg) {
+    if (!secCfg) return null;
+    const cfg = typeof secCfg === "string" ? { entity: secCfg } : secCfg;
+    if (!cfg.entity) return null;
+    const st = this._getState(cfg.entity);
+    if (!st) return null;
+    const raw = cfg.attribute ? st.attributes?.[cfg.attribute] : st.state;
+    if (raw === undefined || raw === null || raw === "unavailable" || raw === "unknown" || raw === "") {
+      return null;
+    }
+    const unit = cfg.unit ?? cfg.unit_of_measurement ?? (cfg.attribute ? "" : st.attributes?.unit_of_measurement || "");
+    const prefix = cfg.prefix || "";
+    const suffix = cfg.suffix || "";
+    if (_isValidNumber(raw)) {
+      const num = Number(raw);
+      const dec = cfg.decimals !== undefined ? Number(cfg.decimals) : Number.isInteger(num) ? 0 : 1;
+      return `${prefix}${num.toFixed(dec)}${unit}${suffix}`;
+    }
+    return `${prefix}${raw}${unit ? ` ${unit}` : ""}${suffix}`;
+  }
+
   _computeActiveAppliances(homeKw) {
     const c = this.config;
     const defaultThresholdW = Number(c.active_threshold_w ?? 150);
@@ -500,31 +637,40 @@ class PassableSolarFlowCard extends LitElement {
     for (const a of c.appliances || []) {
       const entityList = a.entities && a.entities.length > 0 ? a.entities : a.entity ? [a.entity] : [];
       if (entityList.length === 0) continue;
+      for (const id of entityList) coveredEntities.add(id);
+
+      if (!this._checkVisibility(a.visibility)) continue;
 
       let totalKw = 0;
       let peakEntity = entityList[0];
-      let peakKw = -1;
+      let peakAbsKw = -1;
       for (const id of entityList) {
-        coveredEntities.add(id);
-        const kw = Math.max(0, _toKw(this._getState(id)));
+        let kw = _toKw(this._getState(id));
+        if (!a.accept_negative) kw = Math.max(0, kw);
         totalKw += kw;
-        if (kw > peakKw) {
-          peakKw = kw;
+        if (Math.abs(kw) > peakAbsKw) {
+          peakAbsKw = Math.abs(kw);
           peakEntity = id;
         }
       }
 
-      const watts = totalKw * 1000;
+      const isFeedingHome = Boolean(a.accept_negative && totalKw < -0.005);
+      const absKw = Math.abs(totalKw);
+      const absWatts = absKw * 1000;
       const threshold = Number(a.threshold_w ?? defaultThresholdW);
-      if (watts >= threshold) {
+      if (absWatts >= threshold || a.display_zero === true) {
         active.push({
           name: a.name || _cleanSpanName(peakEntity, c.span_entity_keyword, this._getState(peakEntity)),
           icon: a.icon || _guessIcon(a.name || peakEntity),
           color: a.color || null,
-          watts,
-          kw: totalKw,
+          watts: totalKw * 1000,
+          absWatts,
+          kw: absKw,
+          isFeedingHome,
+          isIdle: absWatts < 10,
+          secondary: this._formatSecondaryInfo(a.secondary_info),
           entity: peakEntity,
-          sharePct: homeKw > 0.01 ? Math.min(100, Math.round((totalKw / homeKw) * 100)) : 0,
+          sharePct: homeKw > 0.01 ? Math.min(100, Math.round((absKw / homeKw) * 100)) : 0,
         });
       }
     }
@@ -546,7 +692,11 @@ class PassableSolarFlowCard extends LitElement {
             icon: _guessIcon(name),
             color: null,
             watts,
+            absWatts: watts,
             kw,
+            isFeedingHome: false,
+            isIdle: false,
+            secondary: null,
             entity: id,
             sharePct: homeKw > 0.01 ? Math.min(100, Math.round((kw / homeKw) * 100)) : 0,
           });
@@ -554,17 +704,188 @@ class PassableSolarFlowCard extends LitElement {
       }
     }
 
-    active.sort((a, b) => b.watts - a.watts);
+    active.sort((a, b) => b.absWatts - a.absWatts);
     const overflow = Math.max(0, active.length - maxItems);
     return { items: active.slice(0, maxItems), overflow, totalCount: active.length };
   }
 
-  _handleNodeTap(entityId, navPath) {
-    if (navPath) {
-      _navigate(navPath);
-    } else if (entityId) {
-      _fireMoreInfo(this, entityId);
+  _executeAction(actionCfg, defaultEntityId, fallbackNavPath) {
+    const act = actionCfg || (fallbackNavPath ? { action: "navigate", navigation_path: fallbackNavPath } : { action: "more-info" });
+    if (!act || act.action === "none") return;
+    if (act.action === "solar-forecast") {
+      this._openSolarForecastModal();
+    } else if (act.action === "navigate" && act.navigation_path) {
+      _navigate(act.navigation_path);
+    } else if (act.action === "more-info") {
+      _fireMoreInfo(this, act.entity || defaultEntityId);
     }
+  }
+
+  _onNodePointerDown(holdAction, defaultEntityId) {
+    this._holdTriggered = false;
+    if (this._holdTimer) clearTimeout(this._holdTimer);
+    if (!holdAction || holdAction.action === "none") return;
+    this._holdTimer = setTimeout(() => {
+      this._holdTriggered = true;
+      this._holdTimer = null;
+      this._executeAction(holdAction, defaultEntityId, null);
+    }, 500);
+  }
+
+  _onNodePointerUp(tapAction, defaultEntityId, fallbackNavPath) {
+    if (this._holdTimer) {
+      clearTimeout(this._holdTimer);
+      this._holdTimer = null;
+    }
+    if (this._holdTriggered) {
+      this._holdTriggered = false;
+      return;
+    }
+    this._executeAction(tapAction, defaultEntityId, fallbackNavPath);
+  }
+
+  _onNodePointerCancel() {
+    if (this._holdTimer) {
+      clearTimeout(this._holdTimer);
+      this._holdTimer = null;
+    }
+  }
+
+  async _openSolarForecastModal() {
+    this._forecastModalOpen = true;
+    this._forecastDay = "today";
+    this._forecastHoverIdx = null;
+    this._forecastLoading = true;
+    this._forecastError = null;
+    try {
+      const data = await this._fetchSolarForecastData();
+      this._forecastData = data;
+    } catch (err) {
+      this._forecastError = err?.message || "Unable to load solar forecast history.";
+    } finally {
+      this._forecastLoading = false;
+    }
+  }
+
+  _closeSolarForecastModal() {
+    this._forecastModalOpen = false;
+    this._forecastHoverIdx = null;
+  }
+
+  _getSunBounds() {
+    const sun = this._getState("sun.sun");
+    let riseH = 7.0;
+    let setH = 17.0;
+    if (sun?.attributes?.next_rising) {
+      const d = new Date(sun.attributes.next_rising);
+      if (!Number.isNaN(d.getTime())) riseH = d.getHours() + d.getMinutes() / 60;
+    }
+    if (sun?.attributes?.next_setting) {
+      const d = new Date(sun.attributes.next_setting);
+      if (!Number.isNaN(d.getTime())) setH = d.getHours() + d.getMinutes() / 60;
+    }
+    if (setH <= riseH + 1) {
+      riseH = 7.0;
+      setH = 17.0;
+    }
+    return { riseH, setH };
+  }
+
+  async _fetchSolarForecastData() {
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const startOfTomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
+    const endOfTomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 2, 0, 0, 0, 0);
+
+    const forecastToday = new Array(24).fill(0);
+    const forecastTomorrow = new Array(24).fill(0);
+    let forecastErr = null;
+
+    try {
+      const res = await this.hass.callWS({ type: "energy/solar_forecast" });
+      for (const entry of Object.values(res || {})) {
+        const whHours = entry?.wh_hours || {};
+        for (const [iso, wh] of Object.entries(whHours)) {
+          const dt = new Date(iso);
+          const t = dt.getTime();
+          if (Number.isNaN(t)) continue;
+          const kw = Math.max(0, Number(wh) / 1000);
+          if (t >= startOfToday.getTime() && t < startOfTomorrow.getTime()) {
+            forecastToday[dt.getHours()] += kw;
+          } else if (t >= startOfTomorrow.getTime() && t < endOfTomorrow.getTime()) {
+            forecastTomorrow[dt.getHours()] += kw;
+          }
+        }
+      }
+    } catch (e) {
+      forecastErr = e;
+    }
+
+    // Actual 15-min slots for today (96 slots covering 0..24h)
+    const slots = 96;
+    const slotSums = new Array(slots).fill(0);
+    const slotCounts = new Array(slots).fill(0);
+    const solarEntity = this.config.solar_power_entity;
+    const isWatts =
+      String(this._getState(solarEntity)?.attributes?.unit_of_measurement || "").toLowerCase().startsWith("w");
+
+    if (solarEntity) {
+      try {
+        const hist = await this.hass.callWS({
+          type: "history/history_during_period",
+          start_time: startOfToday.toISOString(),
+          end_time: now.toISOString(),
+          entity_ids: [solarEntity],
+          minimal_response: true,
+          significant_changes_only: false,
+        });
+        const rows = hist?.[solarEntity] || [];
+        for (const row of rows) {
+          const val = Number(row.s);
+          if (!Number.isFinite(val)) continue;
+          const tsMs = typeof row.lu === "number" ? row.lu * 1000 : new Date(row.last_updated || row.lu).getTime();
+          if (!Number.isFinite(tsMs) || tsMs < startOfToday.getTime() || tsMs > now.getTime()) continue;
+          const idx = Math.min(slots - 1, Math.max(0, Math.floor((tsMs - startOfToday.getTime()) / (15 * 60 * 1000))));
+          const kw = Math.max(0, isWatts ? val / 1000 : val);
+          slotSums[idx] += kw;
+          slotCounts[idx] += 1;
+        }
+      } catch (_ignore) {
+        // Leave actual empty if recorder unavailable
+      }
+    }
+
+    const nowSlot = Math.min(slots - 1, Math.max(0, Math.floor((now.getTime() - startOfToday.getTime()) / (15 * 60 * 1000))));
+    const actualToday = new Array(nowSlot + 1).fill(null);
+    let lastVal = 0;
+    for (let i = 0; i <= nowSlot; i++) {
+      if (slotCounts[i] > 0) {
+        lastVal = slotSums[i] / slotCounts[i];
+        actualToday[i] = lastVal;
+      } else {
+        actualToday[i] = i === 0 ? 0 : lastVal;
+      }
+    }
+
+    if (forecastErr && actualToday.every((v) => v === 0)) {
+      throw forecastErr;
+    }
+
+    const nowHour = now.getHours() + now.getMinutes() / 60;
+    let expSoFarKwh = 0;
+    for (let h = 0; h < 24; h++) {
+      if (h + 1 <= nowHour) expSoFarKwh += forecastToday[h];
+      else if (h < nowHour) expSoFarKwh += forecastToday[h] * (nowHour - h);
+    }
+
+    return {
+      forecastToday,
+      forecastTomorrow,
+      actualToday,
+      nowHour,
+      expSoFarKwh,
+      sunBounds: this._getSunBounds(),
+    };
   }
 
   _arrowPolygon(x, y, dir, color) {
@@ -582,8 +903,8 @@ class PassableSolarFlowCard extends LitElement {
    * Because @keyframes psfc-dash-flow animates stroke-dashoffset from 0 -> -24, the pulse
    * ALWAYS travels strictly in the source -> sink direction (matching the arrowhead).
    */
-  _renderBusLine(x1, y1, x2, y2, kw, color, arrowPos, arrowDir, isDashedStatic = false) {
-    const active = kw >= 0.02;
+  _renderBusLine(x1, y1, x2, y2, kw, color, arrowPos, arrowDir, isDashedStatic = false, refKw = null) {
+    const active = kw >= 0.01;
     const isPulse = active && this.config.animation_mode === "pulse" && !this._pageHidden;
     if (isDashedStatic) {
       return svg`
@@ -592,13 +913,21 @@ class PassableSolarFlowCard extends LitElement {
       `;
     }
     if (!active) {
+      const idleMode = this.config.idle_line_mode || "hide";
+      if (idleMode === "hide") return svg``;
+      if (idleMode === "dashed") {
+        return svg`
+          <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"
+                stroke="var(--m3-outline-variant)" stroke-width="1.5" stroke-dasharray="4 4" stroke-opacity="0.5" stroke-linecap="round" />
+        `;
+      }
       return svg`
         <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"
               stroke="var(--m3-outline-variant)" stroke-width="1.5" stroke-opacity="0.55" stroke-linecap="round" />
       `;
     }
     const sw = _strokeWidth(kw).toFixed(1);
-    const dur = _pulseDuration(kw);
+    const dur = _pulseDuration(kw, this.config, refKw);
     return svg`
       ${isPulse
         ? svg`<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"
@@ -612,13 +941,21 @@ class PassableSolarFlowCard extends LitElement {
 
   /**
    * Renders a directional SVG curved branch path ALWAYS oriented from source -> sink.
-   * Negative stroke-dashoffset animates strictly along path direction (Home -> Appliance).
+   * Negative stroke-dashoffset animates strictly along path direction.
    */
-  _renderBranchPath(d, kw, color, arrowPos, arrowDir) {
-    const active = kw >= 0.02;
-    const isPulse = active && this.config.animation_mode === "pulse" && !this._pageHidden;
+  _renderBranchPath(d, kw, color, arrowPos, arrowDir, refKw = null) {
+    const active = kw >= 0.01;
+    if (!active) {
+      const idleMode = this.config.idle_line_mode || "hide";
+      if (idleMode === "hide") return svg``;
+      return svg`
+        <path d="${d}" fill="none" stroke="var(--m3-outline-variant)" stroke-width="1.5"
+              stroke-dasharray="${idleMode === "dashed" ? "4 4" : "none"}" stroke-opacity="0.5" stroke-linecap="round" />
+      `;
+    }
+    const isPulse = this.config.animation_mode === "pulse" && !this._pageHidden;
     const sw = Math.min(4.2, Math.max(2, _strokeWidth(kw) * 0.85)).toFixed(1);
-    const dur = _pulseDuration(kw);
+    const dur = _pulseDuration(kw, this.config, refKw);
     return svg`
       ${isPulse
         ? svg`<path d="${d}" fill="none" stroke="${color}" stroke-width="${sw}"
@@ -630,12 +967,14 @@ class PassableSolarFlowCard extends LitElement {
   }
 
   _renderBranchNode(item, slotClass, accentColor) {
+    const dec = this.config.kilo_decimals ?? 2;
+    const subLabel = item.secondary || `${item.sharePct}%`;
     return html`
       <button
         type="button"
-        class="branch-node ${slotClass}"
+        class="branch-node ${slotClass} ${item.isIdle ? "is-idle-dim" : ""}"
         style="--branch-accent: ${accentColor};"
-        title="${item.name} (${_fmtWatts(item.watts)} · ${item.sharePct}%)"
+        title="${item.name} (${_fmtWatts(item.watts, dec)}${item.secondary ? ` · ${item.secondary}` : ` · ${item.sharePct}%`})"
         @click=${() => _fireMoreInfo(this, item.entity)}
       >
         <ha-ripple></ha-ripple>
@@ -644,11 +983,11 @@ class PassableSolarFlowCard extends LitElement {
           <span class="branch-name">${item.name}</span>
         </div>
         <div class="branch-metrics">
-          <span class="branch-watts tabular">${_fmtWatts(item.watts)}</span>
-          <span class="branch-share tabular">${item.sharePct}%</span>
+          <span class="branch-watts tabular">${_fmtWatts(item.watts, dec)}</span>
+          <span class="branch-share tabular">${subLabel}</span>
         </div>
         <div class="branch-bar">
-          <div class="branch-bar-fill" style="width:${item.sharePct}%;"></div>
+          <div class="branch-bar-fill" style="width:${item.isIdle ? 0 : item.sharePct}%;"></div>
         </div>
       </button>
     `;
@@ -656,40 +995,45 @@ class PassableSolarFlowCard extends LitElement {
 
   _renderHubFlow(m) {
     const c = this.config;
-    const solarActive = m.solarKw >= 0.02;
-    const gridActive = !m.offGrid && m.gridAbsKw >= 0.02;
-    const battActive = m.battAbsKw >= 0.02;
-    const homeActive = m.homeKw >= 0.02;
+    const dec = c.kilo_decimals ?? 2;
+    const dimIdle = c.dim_idle_nodes !== false;
+    const solarActive = m.solarKw >= 0.01;
+    const gridActive = !m.offGrid && m.gridAbsKw >= 0.01;
+    const battActive = m.battAbsKw >= 0.01;
+    const homeActive = m.homeKw >= 0.01;
+    const refKw = Math.max(0.25, m.solarKw, m.gridAbsKw, m.battAbsKw, m.homeKw);
 
     const gridColor = m.offGrid
       ? "var(--m3-danger)"
-      : m.gridExportKw >= 0.02
+      : m.gridExportKw >= 0.01
       ? "var(--psfc-export)"
-      : "var(--psfc-grid)";
+      : gridActive
+      ? "var(--psfc-grid)"
+      : "var(--m3-on-surface-variant)";
     const gridLabel = m.offGrid
       ? "Offline"
-      : m.gridExportKw >= 0.02
+      : m.gridExportKw >= 0.01
       ? "Exporting"
-      : m.gridImportKw >= 0.02
+      : m.gridImportKw >= 0.01
       ? "Importing"
       : "Idle";
     const gridIcon = m.offGrid ? "mdi:transmission-tower-off" : "mdi:transmission-tower";
 
     const battColor =
-      m.battChargingKw >= 0.02
+      m.battChargingKw >= 0.01
         ? "var(--psfc-batt)"
-        : m.battDischargingKw >= 0.02
+        : m.battDischargingKw >= 0.01
         ? "var(--psfc-solar)"
         : "var(--m3-on-surface-variant)";
     const battLabel = m.offGrid
       ? `~${Math.min(99, m.backupHours).toFixed(1)}h est`
-      : m.battChargingKw >= 0.02
+      : m.battChargingKw >= 0.01
       ? "Charging"
-      : m.battDischargingKw >= 0.02
+      : m.battDischargingKw >= 0.01
       ? "Discharging"
       : "Standby";
     const battIcon =
-      m.battChargingKw >= 0.02
+      m.battChargingKw >= 0.01
         ? "mdi:battery-charging"
         : m.soc <= 20
         ? "mdi:battery-low"
@@ -704,7 +1048,7 @@ class PassableSolarFlowCard extends LitElement {
     const branches = branchData.items;
     const bCount = branches.length;
     const hasLowerRow = bCount >= 3;
-    const stageHeight = hasLowerRow ? 356 : 274;
+    const stageHeight = hasLowerRow ? 374 : 288;
     const hasFlankers = bCount >= 1;
     const homeLeftEdge = hasFlankers ? 120 : 108;
     const homeRightEdge = hasFlankers ? 240 : 252;
@@ -712,15 +1056,15 @@ class PassableSolarFlowCard extends LitElement {
 
     // Strictly orient every SVG line from SOURCE -> SINK so negative dashoffset matches the arrow!
     const gridLine = m.offGrid
-      ? this._renderBusLine(108, 134, 180, 134, 0, "var(--m3-danger)", { x: 144, y: 134 }, "left", true)
-      : m.gridExportKw >= 0.02
-      ? this._renderBusLine(180, 134, 108, 134, m.gridExportKw, "var(--psfc-export)", { x: 140, y: 134 }, "left")
-      : this._renderBusLine(108, 134, 180, 134, m.gridImportKw, "var(--psfc-grid)", { x: 148, y: 134 }, "right");
+      ? this._renderBusLine(108, 144, 180, 144, 0, "var(--m3-danger)", { x: 144, y: 144 }, "left", true, refKw)
+      : m.gridExportKw >= 0.01
+      ? this._renderBusLine(180, 144, 108, 144, m.gridExportKw, "var(--psfc-export)", { x: 140, y: 144 }, "left", false, refKw)
+      : this._renderBusLine(108, 144, 180, 144, m.gridImportKw, "var(--psfc-grid)", { x: 148, y: 144 }, "right", false, refKw);
 
     const battLine =
-      m.battChargingKw >= 0.02
-        ? this._renderBusLine(180, 134, 252, 134, m.battChargingKw, "var(--psfc-batt)", { x: 218, y: 134 }, "right")
-        : this._renderBusLine(252, 134, 180, 134, m.battDischargingKw, "var(--psfc-solar)", { x: 214, y: 134 }, "left");
+      m.battChargingKw >= 0.01
+        ? this._renderBusLine(180, 144, 252, 144, m.battChargingKw, "var(--psfc-batt)", { x: 218, y: 144 }, "right", false, refKw)
+        : this._renderBusLine(252, 144, 180, 144, m.battDischargingKw, "var(--psfc-solar)", { x: 214, y: 144 }, "left", false, refKw);
 
     const hubDotColor = m.offGrid
       ? "var(--m3-danger)"
@@ -728,47 +1072,80 @@ class PassableSolarFlowCard extends LitElement {
       ? "var(--psfc-solar)"
       : "var(--m3-on-surface-variant)";
 
+    // Node actions (default Solar tap -> Forecast popup; others -> more-info)
+    const solarTap = c.solar_tap_action || { action: "solar-forecast" };
+    const solarHold = c.solar_hold_action || (c.solar_navigation_path ? { action: "navigate", navigation_path: c.solar_navigation_path } : { action: "more-info" });
+    const gridTap = c.grid_tap_action || (c.grid_navigation_path ? { action: "navigate", navigation_path: c.grid_navigation_path } : { action: "more-info" });
+    const gridHold = c.grid_hold_action || { action: "more-info" };
+    const battTap = c.battery_tap_action || (c.battery_navigation_path ? { action: "navigate", navigation_path: c.battery_navigation_path } : { action: "more-info" });
+    const battHold = c.battery_hold_action || { action: "more-info" };
+    const homeTap = c.home_tap_action || (c.home_navigation_path ? { action: "navigate", navigation_path: c.home_navigation_path } : { action: "more-info" });
+    const homeHold = c.home_hold_action || { action: "more-info" };
+
     return html`
       <div class="hub-stage" style="height: ${stageHeight}px;">
         <svg class="hub-svg" viewBox="0 0 360 ${stageHeight}" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
-          ${this._renderBusLine(180, 68, 180, 134, m.solarKw, "var(--psfc-solar)", { x: 180, y: 102 }, "down")}
+          ${this._renderBusLine(180, 74, 180, 144, m.solarKw, "var(--psfc-solar)", { x: 180, y: 110 }, "down", false, refKw)}
           ${gridLine}
           ${battLine}
-          ${this._renderBusLine(180, 134, 180, 204, m.homeKw, "var(--psfc-home)", { x: 180, y: 170 }, "down")}
+          ${this._renderBusLine(180, 144, 180, 214, m.homeKw, "var(--psfc-home)", { x: 180, y: 180 }, "down", false, refKw)}
 
-          <!-- Active Load Branches (strictly Home -> Appliance) -->
+          <!-- Active Load Branches (flipped automatically if accept_negative feeds Home) -->
           ${bCount >= 1
-            ? this._renderBusLine(homeLeftEdge, 237, 92, 237, branches[0].kw, branchAccent(branches[0], 0), { x: 104, y: 237 }, "left")
+            ? branches[0].isFeedingHome
+              ? this._renderBusLine(92, 250, homeLeftEdge, 250, branches[0].kw, branchAccent(branches[0], 0), { x: 108, y: 250 }, "right", false, refKw)
+              : this._renderBusLine(homeLeftEdge, 250, 92, 250, branches[0].kw, branchAccent(branches[0], 0), { x: 104, y: 250 }, "left", false, refKw)
             : ""}
           ${bCount >= 2
-            ? this._renderBusLine(homeRightEdge, 237, 268, 237, branches[1].kw, branchAccent(branches[1], 1), { x: 256, y: 237 }, "right")
+            ? branches[1].isFeedingHome
+              ? this._renderBusLine(268, 250, homeRightEdge, 250, branches[1].kw, branchAccent(branches[1], 1), { x: 252, y: 250 }, "left", false, refKw)
+              : this._renderBusLine(homeRightEdge, 250, 268, 250, branches[1].kw, branchAccent(branches[1], 1), { x: 256, y: 250 }, "right", false, refKw)
             : ""}
           ${bCount === 3
-            ? this._renderBusLine(180, 270, 180, 300, branches[2].kw, branchAccent(branches[2], 2), { x: 180, y: 287 }, "down")
+            ? branches[2].isFeedingHome
+              ? this._renderBusLine(180, 314, 180, 286, branches[2].kw, branchAccent(branches[2], 2), { x: 180, y: 298 }, "up", false, refKw)
+              : this._renderBusLine(180, 286, 180, 314, branches[2].kw, branchAccent(branches[2], 2), { x: 180, y: 302 }, "down", false, refKw)
             : ""}
           ${bCount >= 4
             ? svg`
-                ${this._renderBranchPath("M 160 270 C 160 288, 90 280, 90 300", branches[2].kw, branchAccent(branches[2], 2), { x: 90, y: 294 }, "down")}
-                ${this._renderBranchPath("M 200 270 C 200 288, 270 280, 270 300", branches[3].kw, branchAccent(branches[3], 3), { x: 270, y: 294 }, "down")}
+                ${this._renderBranchPath(
+                  branches[2].isFeedingHome ? "M 90 314 C 90 296, 160 304, 160 286" : "M 160 286 C 160 304, 90 296, 90 314",
+                  branches[2].kw,
+                  branchAccent(branches[2], 2),
+                  { x: branches[2].isFeedingHome ? 160 : 90, y: branches[2].isFeedingHome ? 292 : 308 },
+                  branches[2].isFeedingHome ? "up" : "down",
+                  refKw
+                )}
+                ${this._renderBranchPath(
+                  branches[3].isFeedingHome ? "M 270 314 C 270 296, 200 304, 200 286" : "M 200 286 C 200 304, 270 296, 270 314",
+                  branches[3].kw,
+                  branchAccent(branches[3], 3),
+                  { x: branches[3].isFeedingHome ? 200 : 270, y: branches[3].isFeedingHome ? 292 : 308 },
+                  branches[3].isFeedingHome ? "up" : "down",
+                  refKw
+                )}
               `
             : ""}
 
-          <circle cx="180" cy="134" r="7" fill="var(--m3-surface-high)" stroke="var(--m3-outline-variant)" stroke-width="1.5" />
-          <circle cx="180" cy="134" r="2.8" fill="${hubDotColor}" />
+          <circle cx="180" cy="144" r="7" fill="var(--m3-surface-high)" stroke="var(--m3-outline-variant)" stroke-width="1.5" />
+          <circle cx="180" cy="144" r="2.8" fill="${hubDotColor}" />
         </svg>
 
         <!-- Solar Node (Top) -->
         <button
           type="button"
-          class="flow-node node-solar ${solarActive ? "is-active" : ""}"
-          @click=${() => this._handleNodeTap(c.solar_power_entity, c.solar_navigation_path)}
+          class="flow-node node-solar ${solarActive ? "is-active" : dimIdle ? "is-idle-dim" : ""}"
+          @pointerdown=${() => this._onNodePointerDown(solarHold, c.solar_power_entity)}
+          @pointerup=${() => this._onNodePointerUp(solarTap, c.solar_power_entity, null)}
+          @pointercancel=${() => this._onNodePointerCancel()}
+          @pointerleave=${() => this._onNodePointerCancel()}
         >
           <ha-ripple></ha-ripple>
           <div class="node-head">
             <span class="node-label solar-text"><ha-icon icon="mdi:solar-power-variant"></ha-icon>Solar</span>
             ${m.solarPctCap !== null ? html`<span class="node-meta tabular">${m.solarPctCap}%</span>` : ""}
           </div>
-          <div class="node-value tabular">${_fmtKw(m.solarKw)}</div>
+          <div class="node-value tabular">${_fmtKw(m.solarKw, false, dec)}</div>
           ${m.solarTodayKwh !== null
             ? html`<div class="node-sub tabular">${m.solarTodayKwh.toFixed(1)} kWh today</div>`
             : html`<div class="node-sub">${solarActive ? "Producing" : "Idle"}</div>`}
@@ -777,29 +1154,35 @@ class PassableSolarFlowCard extends LitElement {
         <!-- Grid Node (Middle-Left) -->
         <button
           type="button"
-          class="flow-node node-grid ${m.offGrid ? "is-danger" : m.gridExportKw >= 0.02 ? "is-export" : gridActive ? "is-active" : ""}"
-          @click=${() => this._handleNodeTap(c.grid_power_entity, c.grid_navigation_path)}
+          class="flow-node node-grid ${m.offGrid ? "is-danger" : m.gridExportKw >= 0.01 ? "is-export" : gridActive ? "is-active" : dimIdle ? "is-idle-dim" : ""}"
+          @pointerdown=${() => this._onNodePointerDown(gridHold, c.grid_power_entity)}
+          @pointerup=${() => this._onNodePointerUp(gridTap, c.grid_power_entity, null)}
+          @pointercancel=${() => this._onNodePointerCancel()}
+          @pointerleave=${() => this._onNodePointerCancel()}
         >
           <ha-ripple></ha-ripple>
           <div class="node-head">
             <span class="node-label" style="color: ${gridColor}"><ha-icon icon="${gridIcon}"></ha-icon>Grid</span>
           </div>
-          <div class="node-value tabular">${m.offGrid ? "Offline" : _fmtKw(m.gridAbsKw)}</div>
+          <div class="node-value tabular">${m.offGrid ? "Offline" : _fmtKw(m.gridAbsKw, false, dec)}</div>
           <div class="node-sub">${gridLabel}</div>
         </button>
 
         <!-- Battery Node (Middle-Right) -->
         <button
           type="button"
-          class="flow-node node-battery ${battActive ? (m.battChargingKw >= 0.02 ? "is-charging" : "is-discharging") : ""}"
-          @click=${() => this._handleNodeTap(c.battery_power_entity || c.battery_soc_entity, c.battery_navigation_path)}
+          class="flow-node node-battery ${battActive ? (m.battChargingKw >= 0.01 ? "is-charging" : "is-discharging") : dimIdle && !m.offGrid ? "is-idle-dim" : ""}"
+          @pointerdown=${() => this._onNodePointerDown(battHold, c.battery_power_entity || c.battery_soc_entity)}
+          @pointerup=${() => this._onNodePointerUp(battTap, c.battery_power_entity || c.battery_soc_entity, null)}
+          @pointercancel=${() => this._onNodePointerCancel()}
+          @pointerleave=${() => this._onNodePointerCancel()}
         >
           <ha-ripple></ha-ripple>
           <div class="node-head">
             <span class="node-label" style="color: ${battColor}"><ha-icon icon="${battIcon}"></ha-icon>${c.battery_label || "PW3"}</span>
             <span class="node-soc tabular">${Math.round(m.soc)}%</span>
           </div>
-          <div class="node-value tabular">${_fmtKw(m.battAbsKw)}</div>
+          <div class="node-value tabular">${_fmtKw(m.battAbsKw, false, dec)}</div>
           <div class="mini-bar">
             <div class="mini-bar-fill" style="width:${m.soc}%; background:${m.soc <= 15 ? "var(--m3-danger)" : battColor}"></div>
           </div>
@@ -810,7 +1193,10 @@ class PassableSolarFlowCard extends LitElement {
         <button
           type="button"
           class="flow-node node-home ${homeActive ? "is-active" : ""} ${hasFlankers ? "has-branches" : ""}"
-          @click=${() => this._handleNodeTap(c.home_power_entity, c.home_navigation_path)}
+          @pointerdown=${() => this._onNodePointerDown(homeHold, c.home_power_entity)}
+          @pointerup=${() => this._onNodePointerUp(homeTap, c.home_power_entity, null)}
+          @pointercancel=${() => this._onNodePointerCancel()}
+          @pointerleave=${() => this._onNodePointerCancel()}
         >
           <ha-ripple></ha-ripple>
           <div class="node-head">
@@ -821,7 +1207,7 @@ class PassableSolarFlowCard extends LitElement {
               ? html`<span class="node-meta tabular">${m.homeTodayKwh.toFixed(1)} kWh</span>`
               : ""}
           </div>
-          <div class="node-value tabular">${_fmtKw(m.homeKw)}</div>
+          <div class="node-value tabular">${_fmtKw(m.homeKw, false, dec)}</div>
           ${hasFlankers && m.homeTodayKwh !== null
             ? html`<div class="node-sub tabular">${m.homeTodayKwh.toFixed(1)} kWh</div>`
             : ""}
@@ -837,6 +1223,216 @@ class PassableSolarFlowCard extends LitElement {
               ${this._renderBranchNode(branches[3], "branch-bottom-right", branchAccent(branches[3], 3))}
             `
           : ""}
+      </div>
+    `;
+  }
+
+  _renderSolarForecastModal(m) {
+    if (!this._forecastModalOpen) return "";
+    const d = this._forecastData;
+    const isToday = this._forecastDay === "today";
+    const navPath =
+      this.config.solar_navigation_path ||
+      (this.config.nav_buttons || []).find((b) => (b.label || "").toLowerCase().includes("solar"))?.navigation_path ||
+      null;
+
+    const plotChart = () => {
+      if (this._forecastLoading) {
+        return html`<div class="modal-state">Loading solar forecast &amp; history…</div>`;
+      }
+      if (this._forecastError) {
+        return html`<div class="modal-state is-error">${this._forecastError}</div>`;
+      }
+      if (!d) return "";
+
+      const W = 560;
+      const H = 210;
+      const padL = 38;
+      const padR = 14;
+      const padT = 16;
+      const padB = 28;
+      const cw = W - padL - padR;
+      const ch = H - padT - padB;
+
+      const forecast = isToday ? d.forecastToday : d.forecastTomorrow;
+      const actual = isToday ? d.actualToday : [];
+      const maxVal = Math.max(
+        1,
+        ...forecast,
+        ...actual.map((v) => v || 0)
+      );
+      const yMax = Math.ceil(maxVal * 1.15);
+
+      const xForHour = (h) => padL + (h / 24) * cw;
+      const yForKw = (kw) => padT + ch - (Math.max(0, kw) / yMax) * ch;
+
+      // Dashed forecast line (hour midpoints + edges)
+      const fPts = forecast.map((kw, h) => `${xForHour(h + 0.5).toFixed(1)},${yForKw(kw).toFixed(1)}`);
+      const fPath = `M ${xForHour(0).toFixed(1)},${yForKw(0).toFixed(1)} L ${fPts.join(" L ")} L ${xForHour(24).toFixed(1)},${yForKw(0).toFixed(1)}`;
+
+      // Solid filled actual area
+      let aLinePath = "";
+      let aAreaPath = "";
+      let nowDot = null;
+      if (isToday && actual.length > 0) {
+        const aPts = actual.map((kw, i) => `${xForHour(i * 0.25).toFixed(1)},${yForKw(kw ?? 0).toFixed(1)}`);
+        aLinePath = `M ${aPts.join(" L ")}`;
+        const lastX = xForHour((actual.length - 1) * 0.25).toFixed(1);
+        aAreaPath = `${aLinePath} L ${lastX},${yForKw(0).toFixed(1)} L ${xForHour(0).toFixed(1)},${yForKw(0).toFixed(1)} Z`;
+        nowDot = {
+          x: xForHour((actual.length - 1) * 0.25),
+          y: yForKw(actual[actual.length - 1] ?? 0),
+        };
+      }
+
+      const { riseH, setH } = d.sunBounds;
+      const xRise = xForHour(riseH);
+      const xSet = xForHour(setH);
+
+      const hoverIdx = this._forecastHoverIdx;
+      const hoverHour = hoverIdx !== null ? hoverIdx * 0.25 : null;
+      const hoverForecastKw =
+        hoverHour !== null ? forecast[Math.min(23, Math.floor(hoverHour))] ?? 0 : null;
+      const hoverActualKw =
+        isToday && hoverIdx !== null && hoverIdx < actual.length ? actual[hoverIdx] : null;
+
+      const onPointerMove = (e) => {
+        const rect = e.currentTarget.getBoundingClientRect();
+        const relX = ((e.clientX - rect.left) / rect.width) * W;
+        const h = Math.max(0, Math.min(23.75, ((relX - padL) / cw) * 24));
+        this._forecastHoverIdx = Math.round(h * 4);
+      };
+
+      const yTicks = [0, yMax / 2, yMax];
+      const xTicks = [4, 8, 12, 16, 20];
+
+      return html`
+        <div class="chart-wrap">
+          <svg
+            class="forecast-svg"
+            viewBox="0 0 ${W} ${H}"
+            @pointermove=${onPointerMove}
+            @pointerleave=${() => {
+              this._forecastHoverIdx = null;
+            }}
+          >
+            <!-- Night shading bands -->
+            <rect x="${padL}" y="${padT}" width="${Math.max(0, xRise - padL).toFixed(1)}" height="${ch}" fill="var(--m3-surface-high)" fill-opacity="0.55" />
+            <rect x="${xSet.toFixed(1)}" y="${padT}" width="${Math.max(0, padL + cw - xSet).toFixed(1)}" height="${ch}" fill="var(--m3-surface-high)" fill-opacity="0.55" />
+
+            <!-- Horizontal grid lines -->
+            ${yTicks.map(
+              (v) => svg`
+                <line x1="${padL}" y1="${yForKw(v).toFixed(1)}" x2="${padL + cw}" y2="${yForKw(v).toFixed(1)}"
+                      stroke="var(--m3-outline-variant)" stroke-width="1" stroke-opacity="0.45" />
+                <text x="${padL - 6}" y="${(yForKw(v) + 4).toFixed(1)}" text-anchor="end" class="axis-text">${Math.round(v)}</text>
+              `
+            )}
+
+            <!-- Forecast curve (dashed amber) -->
+            <path d="${fPath}" fill="none" stroke="var(--psfc-solar)" stroke-width="2" stroke-dasharray="5 4" stroke-opacity="0.85" />
+
+            <!-- Actual area + line -->
+            ${aAreaPath ? svg`<path d="${aAreaPath}" fill="var(--psfc-solar)" fill-opacity="0.28" />` : ""}
+            ${aLinePath ? svg`<path d="${aLinePath}" fill="none" stroke="var(--psfc-solar)" stroke-width="2.2" stroke-linejoin="round" />` : ""}
+            ${nowDot ? svg`<circle cx="${nowDot.x.toFixed(1)}" cy="${nowDot.y.toFixed(1)}" r="4" fill="var(--psfc-solar)" stroke="var(--m3-surface-low)" stroke-width="1.5" />` : ""}
+
+            <!-- Hover crosshair -->
+            ${hoverHour !== null
+              ? svg`
+                  <line x1="${xForHour(hoverHour).toFixed(1)}" y1="${padT}" x2="${xForHour(hoverHour).toFixed(1)}" y2="${padT + ch}"
+                        stroke="var(--m3-on-surface-variant)" stroke-width="1" stroke-dasharray="3 3" />
+                `
+              : ""}
+
+            <!-- X axis ticks -->
+            ${xTicks.map(
+              (h) => svg`
+                <text x="${xForHour(h).toFixed(1)}" y="${H - 8}" text-anchor="middle" class="axis-text">${_fmtHourLabel(h)}</text>
+              `
+            )}
+          </svg>
+          <div class="chart-readout tabular">
+            ${hoverHour !== null
+              ? html`
+                  <strong>${_fmtTimeFromHour(hoverHour)}</strong>
+                  <span>Forecast: <strong>${hoverForecastKw.toFixed(2)} kW</strong></span>
+                  ${hoverActualKw !== null
+                    ? html`<span>Actual: <strong>${hoverActualKw.toFixed(2)} kW</strong></span>
+                        <span>Δ ${(hoverActualKw - hoverForecastKw) >= 0 ? "+" : ""}${(hoverActualKw - hoverForecastKw).toFixed(2)} kW</span>`
+                    : ""}
+                `
+              : html`
+                  <span class="legend-item"><i class="legend-solid"></i>Actual</span>
+                  <span class="legend-item"><i class="legend-dash"></i>Forecast (hover chart to inspect)</span>
+                `}
+          </div>
+        </div>
+      `;
+    };
+
+    const gen = m.solarTodayKwh ?? 0;
+    const fcToday = m.forecastTodayKwh ?? 0;
+    const pacePct =
+      d && d.expSoFarKwh > 0.1
+        ? Math.round(((gen - d.expSoFarKwh) / d.expSoFarKwh) * 100)
+        : null;
+
+    return html`
+      <div class="popup-scrim" @click=${() => this._closeSolarForecastModal()}>
+        <div class="popup-dialog" role="dialog" aria-modal="true" aria-label="Solar Forecast" @click=${(e) => e.stopPropagation()}>
+          <div class="popup-header">
+            <button type="button" class="close-button" aria-label="Close" @click=${() => this._closeSolarForecastModal()}>
+              <ha-ripple></ha-ripple>
+              <ha-icon icon="mdi:close"></ha-icon>
+            </button>
+            <div class="popup-title-wrap">
+              <div class="popup-title">Solar Forecast vs. Actual</div>
+              <div class="popup-sub tabular">${_fmtKw(m.solarKw, false, this.config.kilo_decimals ?? 2)} now</div>
+            </div>
+            <div class="seg-toggle">
+              <button type="button" class="${isToday ? "active" : ""}" @click=${() => { this._forecastDay = "today"; this._forecastHoverIdx = null; }}>Today</button>
+              <button type="button" class="${!isToday ? "active" : ""}" @click=${() => { this._forecastDay = "tomorrow"; this._forecastHoverIdx = null; }}>Tmrw</button>
+            </div>
+          </div>
+
+          <div class="popup-body">
+            ${plotChart()}
+
+            <div class="forecast-stats-grid tabular">
+              <div class="f-stat">
+                <span class="f-stat-label">Generated</span>
+                <span class="f-stat-val">${gen.toFixed(2)} kWh</span>
+              </div>
+              <div class="f-stat">
+                <span class="f-stat-label">Forecast</span>
+                <span class="f-stat-val">${fcToday > 0 ? `${fcToday.toFixed(2)} kWh` : "—"}</span>
+              </div>
+              <div class="f-stat">
+                <span class="f-stat-label">Remaining</span>
+                <span class="f-stat-val">${m.forecastRemKwh !== null ? `${m.forecastRemKwh.toFixed(2)} kWh` : "—"}</span>
+              </div>
+              <div class="f-stat">
+                <span class="f-stat-label">Pace</span>
+                <span class="f-stat-val ${pacePct !== null ? (pacePct >= 0 ? "cost-credit" : "cost-warn") : ""}">
+                  ${pacePct !== null ? `${pacePct >= 0 ? "+" : ""}${pacePct}%` : "—"}
+                </span>
+              </div>
+            </div>
+
+            ${navPath
+              ? html`
+                  <div class="popup-footer">
+                    <button type="button" class="popup-nav-btn" @click=${() => { this._closeSolarForecastModal(); _navigate(navPath); }}>
+                      <ha-ripple></ha-ripple>
+                      <ha-icon icon="mdi:solar-power-variant"></ha-icon>
+                      <span>Open Solar Stats</span>
+                    </button>
+                  </div>
+                `
+              : ""}
+          </div>
+        </div>
       </div>
     `;
   }
@@ -937,6 +1533,12 @@ class PassableSolarFlowCard extends LitElement {
                 ${m.gridExpToday !== null && m.gridImpToday !== null
                   ? html`${hasCost ? " · " : ""}↑${m.gridExpToday.toFixed(1)} ↓${m.gridImpToday.toFixed(1)} kWh`
                   : ""}
+                ${this.config.auxiliary?.entity && this._getState(this.config.auxiliary.entity)
+                  ? html` · <button type="button" class="aux-pill" @click=${() => _fireMoreInfo(this, this.config.auxiliary.entity)}>
+                      ${this.config.auxiliary.icon ? html`<ha-icon icon="${this.config.auxiliary.icon}"></ha-icon>` : ""}
+                      <span>${this.config.auxiliary.name ? `${this.config.auxiliary.name}: ` : ""}${this._getState(this.config.auxiliary.entity).state}${this.config.auxiliary.unit_of_measurement || this._getState(this.config.auxiliary.entity).attributes?.unit_of_measurement || ""}</span>
+                    </button>`
+                  : ""}
               </div>
             </div>
             ${navButtons.length > 0
@@ -988,6 +1590,7 @@ class PassableSolarFlowCard extends LitElement {
           ${this._renderForecast(m)}
         </div>
       </ha-card>
+      ${this._renderSolarForecastModal(m)}
     `;
   }
 
@@ -1238,8 +1841,8 @@ class PassableSolarFlowCard extends LitElement {
         top: 0;
         left: 50%;
         transform: translateX(-50%);
-        width: 138px;
-        height: 68px;
+        width: 140px;
+        height: 74px;
         background: var(--psfc-solar-bg);
       }
       .node-solar:hover {
@@ -1254,9 +1857,9 @@ class PassableSolarFlowCard extends LitElement {
 
       .node-grid {
         left: 0;
-        top: 100px;
+        top: 106px;
         width: 108px;
-        height: 68px;
+        height: 76px;
         background: var(--psfc-grid-bg);
       }
       .node-grid:hover {
@@ -1279,9 +1882,9 @@ class PassableSolarFlowCard extends LitElement {
 
       .node-battery {
         right: 0;
-        top: 100px;
+        top: 106px;
         width: 108px;
-        height: 68px;
+        height: 76px;
         background: var(--psfc-batt-bg);
       }
       .node-battery:hover {
@@ -1299,16 +1902,16 @@ class PassableSolarFlowCard extends LitElement {
       }
 
       .node-home {
-        top: 204px;
+        top: 214px;
         left: 50%;
         transform: translateX(-50%);
         width: 144px;
-        height: 66px;
+        height: 72px;
         background: var(--psfc-home-bg);
       }
       .node-home.has-branches {
         width: 120px;
-        padding: 7px 9px;
+        padding: 8px 9px;
       }
       .node-home:hover {
         transform: translate(-50%, -1px);
@@ -1318,6 +1921,13 @@ class PassableSolarFlowCard extends LitElement {
       }
       .node-home.is-active {
         border-color: color-mix(in srgb, var(--psfc-home) 65%, transparent);
+      }
+      .is-idle-dim {
+        opacity: 0.58;
+        border-style: dashed;
+      }
+      .is-idle-dim:hover {
+        opacity: 0.92;
       }
       .overflow-chip {
         font-size: 11px;
@@ -1353,22 +1963,22 @@ class PassableSolarFlowCard extends LitElement {
       }
       .branch-left {
         left: 0;
-        top: 207px;
+        top: 216px;
         width: 92px;
-        height: 60px;
+        height: 68px;
       }
       .branch-right {
         right: 0;
-        top: 207px;
+        top: 216px;
         width: 92px;
-        height: 60px;
+        height: 68px;
       }
       .branch-bottom-center {
-        top: 300px;
+        top: 314px;
         left: 50%;
         transform: translateX(-50%);
-        width: 150px;
-        height: 54px;
+        width: 152px;
+        height: 58px;
       }
       .branch-bottom-center:hover {
         transform: translate(-50%, -1px);
@@ -1378,15 +1988,15 @@ class PassableSolarFlowCard extends LitElement {
       }
       .branch-bottom-left {
         left: 16px;
-        top: 300px;
+        top: 314px;
         width: 148px;
-        height: 54px;
+        height: 58px;
       }
       .branch-bottom-right {
         right: 16px;
-        top: 300px;
+        top: 314px;
         width: 148px;
-        height: 54px;
+        height: 58px;
       }
       .branch-head {
         display: flex;
@@ -1616,6 +2226,215 @@ class PassableSolarFlowCard extends LitElement {
         color: var(--m3-on-surface-variant);
       }
 
+      .aux-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 3px;
+        border: 0;
+        background: transparent;
+        color: var(--m3-on-surface-variant);
+        font: inherit;
+        padding: 0;
+        cursor: pointer;
+      }
+      .aux-pill ha-icon {
+        --mdc-icon-size: 13px;
+      }
+
+      /* Solar Forecast Modal (no backdrop-filter, M3 adaptive surface) */
+      .popup-scrim {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.52);
+        z-index: 9999;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        box-sizing: border-box;
+      }
+      .popup-dialog {
+        width: 100%;
+        max-width: 600px;
+        border-radius: var(--m3-radius-card);
+        background: var(--m3-surface-low);
+        border: 1px solid var(--m3-outline-variant);
+        box-shadow: var(--md-sys-elevation-level3, 0 8px 28px rgba(0, 0, 0, 0.28));
+        color: var(--m3-on-surface);
+        overflow: hidden;
+      }
+      .popup-header {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 14px 16px;
+        border-bottom: 1px solid color-mix(in srgb, var(--m3-outline-variant) 55%, transparent);
+      }
+      .close-button {
+        position: relative;
+        overflow: hidden;
+        width: 40px;
+        height: 40px;
+        border-radius: var(--m3-radius-full);
+        border: 0;
+        background: var(--m3-surface-high);
+        color: var(--m3-on-surface);
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+        flex-shrink: 0;
+      }
+      .close-button ha-icon {
+        --mdc-icon-size: 20px;
+      }
+      .popup-title-wrap {
+        flex: 1;
+        min-width: 0;
+      }
+      .popup-title {
+        font-size: 16px;
+        font-weight: 600;
+        line-height: 1.25;
+      }
+      .popup-sub {
+        font-size: 12px;
+        color: var(--m3-on-surface-variant);
+      }
+      .seg-toggle {
+        display: inline-flex;
+        border-radius: var(--m3-radius-full);
+        border: 1px solid var(--m3-outline-variant);
+        background: var(--m3-surface);
+        padding: 2px;
+        flex-shrink: 0;
+      }
+      .seg-toggle button {
+        border: 0;
+        background: transparent;
+        color: var(--m3-on-surface-variant);
+        padding: 5px 12px;
+        border-radius: var(--m3-radius-full);
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .seg-toggle button.active {
+        background: var(--psfc-solar-bg);
+        color: var(--psfc-solar);
+      }
+      .popup-body {
+        padding: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      .modal-state {
+        padding: 40px 16px;
+        text-align: center;
+        font-size: 13px;
+        color: var(--m3-on-surface-variant);
+      }
+      .modal-state.is-error {
+        color: var(--m3-danger);
+      }
+      .chart-wrap {
+        display: flex;
+        flex-direction: column;
+        gap: 8px;
+      }
+      .forecast-svg {
+        width: 100%;
+        height: auto;
+        display: block;
+        border-radius: var(--m3-radius-md);
+        background: var(--m3-surface);
+      }
+      .axis-text {
+        font-size: 11px;
+        fill: var(--m3-on-surface-variant);
+        font-variant-numeric: tabular-nums;
+      }
+      .chart-readout {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: center;
+        gap: 12px;
+        font-size: 12px;
+        color: var(--m3-on-surface-variant);
+        min-height: 18px;
+      }
+      .chart-readout strong {
+        color: var(--m3-on-surface);
+      }
+      .legend-item {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .legend-solid {
+        width: 12px;
+        height: 3px;
+        border-radius: 2px;
+        background: var(--psfc-solar);
+        display: inline-block;
+      }
+      .legend-dash {
+        width: 14px;
+        height: 0;
+        border-top: 2px dashed var(--psfc-solar);
+        display: inline-block;
+      }
+      .forecast-stats-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 8px;
+      }
+      .f-stat {
+        background: var(--m3-surface);
+        border: 1px solid color-mix(in srgb, var(--m3-outline-variant) 55%, transparent);
+        border-radius: var(--m3-radius-md);
+        padding: 8px 10px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .f-stat-label {
+        font-size: 11px;
+        color: var(--m3-on-surface-variant);
+      }
+      .f-stat-val {
+        font-size: 13px;
+        font-weight: 700;
+        color: var(--m3-on-surface);
+      }
+      .cost-warn {
+        color: var(--m3-warn);
+      }
+      .popup-footer {
+        display: flex;
+        justify-content: flex-end;
+      }
+      .popup-nav-btn {
+        position: relative;
+        overflow: hidden;
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 16px;
+        border-radius: var(--m3-radius-full);
+        border: 1px solid color-mix(in srgb, var(--psfc-solar) 45%, transparent);
+        background: var(--psfc-solar-bg);
+        color: var(--psfc-solar);
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .popup-nav-btn ha-icon {
+        --mdc-icon-size: 16px;
+      }
+
       @media (prefers-reduced-motion: reduce) {
         .flow-pulse {
           animation: none !important;
@@ -1755,8 +2574,36 @@ class PassableSolarFlowCardEditor extends LitElement {
                 <option value="pulse">CSS Pulse (directional drift)</option>
               </select>
             </label>
+            <label class="field">
+              <span class="field-label">Flow Speed Scaling</span>
+              <select
+                class="m3-input"
+                .value=${this.config.flow_rate_model || "relative"}
+                @change=${(e) => this._update("flow_rate_model", e.target.value)}
+              >
+                <option value="relative">Relative (balance of live power)</option>
+                <option value="linear">Linear (fixed max expected kW)</option>
+              </select>
+            </label>
+            <label class="field">
+              <span class="field-label">Idle Line Display</span>
+              <select
+                class="m3-input"
+                .value=${this.config.idle_line_mode || "hide"}
+                @change=${(e) => this._update("idle_line_mode", e.target.value)}
+              >
+                <option value="hide">Hide inactive lines</option>
+                <option value="dashed">Dashed muted lines</option>
+                <option value="muted">Solid muted lines</option>
+              </select>
+            </label>
+            ${this._renderNumber("kW Decimal Places", "kilo_decimals", 2, 1)}
+            ${this._renderNumber("Solar Tolerance (W)", "solar_tolerance_w", 20, 5)}
+            ${this._renderNumber("Grid Tolerance (W)", "grid_tolerance_w", 25, 5)}
+            ${this._renderNumber("Battery Tolerance (W)", "battery_tolerance_w", 25, 5)}
             ${this._renderNumber("Min update interval (ms)", "min_update_interval_ms", 1000, 100)}
             <div class="toggle-grid">
+              ${this._renderToggle("Dim idle nodes", "dim_idle_nodes", true)}
               ${this._renderToggle("Self-powered %", "show_self_powered", true)}
               ${this._renderToggle("Net cost / credit", "show_cost", true)}
               ${this._renderToggle("Solar forecast", "show_forecast", true)}
