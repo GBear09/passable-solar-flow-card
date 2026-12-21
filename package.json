@@ -1,0 +1,28 @@
+{
+  "name": "passable-solar-flow-card",
+  "version": "1.0.0",
+  "description": "Passable Solar Flow Card - Ultra-low-CPU Material 3 Expressive power flow card for Home Assistant with directional Hub Flow, dynamic active appliance cards, SPAN load groups, solar forecast, and off-grid backup estimates.",
+  "main": "passable-solar-flow-card.js",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/GBear09/passable-solar-flow-card.git"
+  },
+  "keywords": [
+    "home-assistant",
+    "hacs",
+    "custom-card",
+    "solar",
+    "power-flow",
+    "span-panel",
+    "powerwall",
+    "energy-monitoring",
+    "material-3",
+    "visual-editor"
+  ],
+  "author": "GBear09",
+  "license": "MIT",
+  "bugs": {
+    "url": "https://github.com/GBear09/passable-solar-flow-card/issues"
+  },
+  "homepage": "https://github.com/GBear09/passable-solar-flow-card#readme"
+}
