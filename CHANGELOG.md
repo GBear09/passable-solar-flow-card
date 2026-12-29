@@ -5,6 +5,12 @@ All notable changes to **Passable Solar Flow Card** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.2] - 2026-12-29
+
+### Fixed
+- **Solar Popup Touch Ghost-Click Self-Dismiss**: Switched hub-node tap handling from `@pointerup` to `@click` (preserving 500 ms long-press hold actions), added `touch-action: manipulation` on interactive flow nodes, and guarded `.popup-scrim` backdrop dismissal against stray/immediate post-open clicks so the Solar Forecast modal no longer flashes and disappears on touchscreens.
+- **Fast, Cached Solar Forecast Modal Loading**: Parallelized `energy/solar_forecast` and actual-solar WebSocket queries, switched actual power history to pre-aggregated 5-minute `recorder/statistics_during_period` (with `significant_changes_only: true` history fallback and live current-slot fill), added a 2-minute stale-while-revalidate cache, and added a request-ID race guard to prevent blank or delayed charts on repeated opens.
+
 ## [1.4.1] - 2026-12-21
 
 ### Changed

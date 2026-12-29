@@ -1,6 +1,6 @@
 /**
  * Passable Solar Flow Card
- * Version: 1.4.1
+ * Version: 1.4.2
  * GitHub: https://github.com/GBear09/passable-solar-flow-card
  *
  * Ultra-low-CPU Material 3 Expressive power flow card for Home Assistant.
@@ -10,7 +10,7 @@
  * daily net cost/credit, self-powered percentage, and off-grid backup estimates.
  */
 
-const CARD_VERSION = "1.4.1";
+const CARD_VERSION = "1.4.2";
 
 const LitElement = Object.getPrototypeOf(
   customElements.get("ha-panel-lovelace") ||
@@ -241,7 +241,12 @@ class PassableSolarFlowCard extends LitElement {
     this._forecastHoverIdx = null;
     this._forecastDay = "today";
     this._holdTimer = null;
-    this._holdTriggered = false;
+    this._holdTriggeredAt = 0;
+    this._modalOpenedAt = 0;
+    this._scrimPointerDown = false;
+    this._forecastFetchedAt = 0;
+    this._forecastDayKey = null;
+    this._forecastReqId = 0;
     this._onVisibilityChange = () => {
       this._pageHidden = document.hidden;
     };
@@ -276,6 +281,7 @@ class PassableSolarFlowCard extends LitElement {
     if (!config) {
       throw new Error("Invalid configuration for passable-solar-flow-card.");
     }
+    const prevSolarEntity = this.config?.solar_power_entity;
     this.config = {
       title: "Energy Flow",
       animation_mode: "static",
@@ -314,6 +320,12 @@ class PassableSolarFlowCard extends LitElement {
     this._trackedEntities = this._computeTrackedEntities();
     this._prevSnapshots = new Map();
     this._lastRenderTs = 0;
+    if (prevSolarEntity !== this.config.solar_power_entity) {
+      this._forecastFetchedAt = 0;
+      this._forecastDayKey = null;
+      this._forecastData = null;
+      this._forecastReqId = (this._forecastReqId || 0) + 1;
+    }
   }
 
   getCardSize() {
@@ -743,55 +755,80 @@ class PassableSolarFlowCard extends LitElement {
     }
   }
 
-  _onNodePointerDown(holdAction, defaultEntityId) {
-    this._holdTriggered = false;
-    if (this._holdTimer) clearTimeout(this._holdTimer);
+  _clearHoldTimer() {
+    if (this._holdTimer) {
+      clearTimeout(this._holdTimer);
+      this._holdTimer = null;
+    }
+  }
+
+  _onNodePointerDown(ev, holdAction, defaultEntityId) {
+    if (ev && ev.button !== undefined && ev.button !== 0) return;
+    this._clearHoldTimer();
     if (!holdAction || holdAction.action === "none") return;
     this._holdTimer = setTimeout(() => {
-      this._holdTriggered = true;
+      this._holdTriggeredAt = Date.now();
       this._holdTimer = null;
       this._executeAction(holdAction, defaultEntityId, null);
     }, 500);
   }
 
-  _onNodePointerUp(tapAction, defaultEntityId, fallbackNavPath) {
-    if (this._holdTimer) {
-      clearTimeout(this._holdTimer);
-      this._holdTimer = null;
-    }
-    if (this._holdTriggered) {
-      this._holdTriggered = false;
+  _onNodeClick(ev, tapAction, defaultEntityId, fallbackNavPath) {
+    this._clearHoldTimer();
+    if (this._holdTriggeredAt && Date.now() - this._holdTriggeredAt < 600) {
+      this._holdTriggeredAt = 0;
+      if (ev) {
+        ev.preventDefault();
+        ev.stopPropagation();
+      }
       return;
     }
     this._executeAction(tapAction, defaultEntityId, fallbackNavPath);
   }
 
-  _onNodePointerCancel() {
-    if (this._holdTimer) {
-      clearTimeout(this._holdTimer);
-      this._holdTimer = null;
-    }
-  }
-
   async _openSolarForecastModal(initialDay = "today") {
+    const now = new Date();
+    const dayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+    const hasSameDayCache = Boolean(this._forecastData) && this._forecastDayKey === dayKey;
+    const hasFreshCache = hasSameDayCache && Date.now() - this._forecastFetchedAt < 120000;
+
+    this._modalOpenedAt = Date.now();
+    this._scrimPointerDown = false;
     this._forecastModalOpen = true;
     this._forecastDay = initialDay === "tomorrow" ? "tomorrow" : "today";
     this._forecastHoverIdx = null;
-    this._forecastLoading = true;
     this._forecastError = null;
+
+    if (hasFreshCache) {
+      this._forecastLoading = false;
+      return;
+    }
+
+    this._forecastLoading = !hasSameDayCache;
+    const reqId = ++this._forecastReqId;
     try {
       const data = await this._fetchSolarForecastData();
+      if (reqId !== this._forecastReqId) return;
       this._forecastData = data;
+      this._forecastFetchedAt = Date.now();
+      this._forecastDayKey = dayKey;
+      this._forecastError = null;
     } catch (err) {
-      this._forecastError = err?.message || "Unable to load solar forecast history.";
+      if (reqId !== this._forecastReqId) return;
+      if (!this._forecastData) {
+        this._forecastError = err?.message || "Unable to load solar forecast history.";
+      }
     } finally {
-      this._forecastLoading = false;
+      if (reqId === this._forecastReqId) {
+        this._forecastLoading = false;
+      }
     }
   }
 
   _closeSolarForecastModal() {
     this._forecastModalOpen = false;
     this._forecastHoverIdx = null;
+    this._scrimPointerDown = false;
   }
 
   _getSunBounds() {
@@ -823,26 +860,6 @@ class PassableSolarFlowCard extends LitElement {
     const forecastTomorrow = new Array(24).fill(0);
     let forecastErr = null;
 
-    try {
-      const res = await this.hass.callWS({ type: "energy/solar_forecast" });
-      for (const entry of Object.values(res || {})) {
-        const whHours = entry?.wh_hours || {};
-        for (const [iso, wh] of Object.entries(whHours)) {
-          const dt = new Date(iso);
-          const t = dt.getTime();
-          if (Number.isNaN(t)) continue;
-          const kw = Math.max(0, Number(wh) / 1000);
-          if (t >= startOfToday.getTime() && t < startOfTomorrow.getTime()) {
-            forecastToday[dt.getHours()] += kw;
-          } else if (t >= startOfTomorrow.getTime() && t < endOfTomorrow.getTime()) {
-            forecastTomorrow[dt.getHours()] += kw;
-          }
-        }
-      }
-    } catch (e) {
-      forecastErr = e;
-    }
-
     // Actual 15-min slots for today (96 slots covering 0..24h)
     const slots = 96;
     const slotSums = new Array(slots).fill(0);
@@ -851,31 +868,92 @@ class PassableSolarFlowCard extends LitElement {
     const isWatts =
       String(this._getState(solarEntity)?.attributes?.unit_of_measurement || "").toLowerCase().startsWith("w");
 
-    if (solarEntity) {
+    const fetchForecast = async () => {
       try {
-        const hist = await this.hass.callWS({
-          type: "history/history_during_period",
+        const res = await this.hass.callWS({ type: "energy/solar_forecast" });
+        for (const entry of Object.values(res || {})) {
+          const whHours = entry?.wh_hours || {};
+          for (const [iso, wh] of Object.entries(whHours)) {
+            const dt = new Date(iso);
+            const t = dt.getTime();
+            if (Number.isNaN(t)) continue;
+            const kw = Math.max(0, Number(wh) / 1000);
+            if (t >= startOfToday.getTime() && t < startOfTomorrow.getTime()) {
+              forecastToday[dt.getHours()] += kw;
+            } else if (t >= startOfTomorrow.getTime() && t < endOfTomorrow.getTime()) {
+              forecastTomorrow[dt.getHours()] += kw;
+            }
+          }
+        }
+      } catch (e) {
+        forecastErr = e;
+      }
+    };
+
+    const parseStatsTs = (raw) => {
+      if (typeof raw === "number") {
+        return raw > 1e12 ? raw : raw * 1000;
+      }
+      return new Date(raw).getTime();
+    };
+
+    const fetchActual = async () => {
+      if (!solarEntity) return;
+      let loadedFromStats = false;
+      try {
+        const stats = await this.hass.callWS({
+          type: "recorder/statistics_during_period",
           start_time: startOfToday.toISOString(),
           end_time: now.toISOString(),
-          entity_ids: [solarEntity],
-          minimal_response: true,
-          significant_changes_only: false,
+          statistic_ids: [solarEntity],
+          period: "5minute",
+          types: ["mean"],
         });
-        const rows = hist?.[solarEntity] || [];
-        for (const row of rows) {
-          const val = Number(row.s);
+        const statsRows = stats?.[solarEntity] || [];
+        for (const row of statsRows) {
+          const val = Number(row.mean);
           if (!Number.isFinite(val)) continue;
-          const tsMs = typeof row.lu === "number" ? row.lu * 1000 : new Date(row.last_updated || row.lu).getTime();
+          const tsMs = parseStatsTs(row.start);
           if (!Number.isFinite(tsMs) || tsMs < startOfToday.getTime() || tsMs > now.getTime()) continue;
           const idx = Math.min(slots - 1, Math.max(0, Math.floor((tsMs - startOfToday.getTime()) / (15 * 60 * 1000))));
           const kw = Math.max(0, isWatts ? val / 1000 : val);
           slotSums[idx] += kw;
           slotCounts[idx] += 1;
+          loadedFromStats = true;
         }
       } catch (_ignore) {
-        // Leave actual empty if recorder unavailable
+        loadedFromStats = false;
       }
-    }
+
+      if (!loadedFromStats) {
+        try {
+          const hist = await this.hass.callWS({
+            type: "history/history_during_period",
+            start_time: startOfToday.toISOString(),
+            end_time: now.toISOString(),
+            entity_ids: [solarEntity],
+            minimal_response: true,
+            no_attributes: true,
+            significant_changes_only: true,
+          });
+          const rows = hist?.[solarEntity] || [];
+          for (const row of rows) {
+            const val = Number(row.s);
+            if (!Number.isFinite(val)) continue;
+            const tsMs = typeof row.lu === "number" ? row.lu * 1000 : new Date(row.last_updated || row.lu).getTime();
+            if (!Number.isFinite(tsMs) || tsMs < startOfToday.getTime() || tsMs > now.getTime()) continue;
+            const idx = Math.min(slots - 1, Math.max(0, Math.floor((tsMs - startOfToday.getTime()) / (15 * 60 * 1000))));
+            const kw = Math.max(0, isWatts ? val / 1000 : val);
+            slotSums[idx] += kw;
+            slotCounts[idx] += 1;
+          }
+        } catch (_ignore) {
+          // Leave actual empty if recorder unavailable
+        }
+      }
+    };
+
+    await Promise.all([fetchForecast(), fetchActual()]);
 
     const nowSlot = Math.min(slots - 1, Math.max(0, Math.floor((now.getTime() - startOfToday.getTime()) / (15 * 60 * 1000))));
     const actualToday = new Array(nowSlot + 1).fill(null);
@@ -886,6 +964,12 @@ class PassableSolarFlowCard extends LitElement {
         actualToday[i] = lastVal;
       } else {
         actualToday[i] = i === 0 ? 0 : lastVal;
+      }
+    }
+    if (solarEntity && slotCounts[nowSlot] === 0) {
+      const liveState = this._getState(solarEntity);
+      if (liveState && _isValidNumber(liveState.state)) {
+        actualToday[nowSlot] = Math.max(0, _toKw(liveState));
       }
     }
 
@@ -1204,10 +1288,11 @@ class PassableSolarFlowCard extends LitElement {
         <button
           type="button"
           class="flow-node node-solar ${solarActive ? "is-active" : dimIdle ? "is-idle-dim" : ""}"
-          @pointerdown=${() => this._onNodePointerDown(solarHold, c.solar_power_entity)}
-          @pointerup=${() => this._onNodePointerUp(solarTap, c.solar_power_entity, null)}
-          @pointercancel=${() => this._onNodePointerCancel()}
-          @pointerleave=${() => this._onNodePointerCancel()}
+          @pointerdown=${(e) => this._onNodePointerDown(e, solarHold, c.solar_power_entity)}
+          @pointerup=${() => this._clearHoldTimer()}
+          @pointercancel=${() => this._clearHoldTimer()}
+          @pointerleave=${() => this._clearHoldTimer()}
+          @click=${(e) => this._onNodeClick(e, solarTap, c.solar_power_entity, null)}
         >
           <ha-ripple></ha-ripple>
           <div class="node-head">
@@ -1229,10 +1314,11 @@ class PassableSolarFlowCard extends LitElement {
         <button
           type="button"
           class="flow-node node-grid ${m.offGrid ? "is-danger" : m.gridExportKw >= 0.01 ? "is-export" : gridActive ? "is-active" : dimIdle ? "is-idle-dim" : ""}"
-          @pointerdown=${() => this._onNodePointerDown(gridHold, c.grid_power_entity)}
-          @pointerup=${() => this._onNodePointerUp(gridTap, c.grid_power_entity, null)}
-          @pointercancel=${() => this._onNodePointerCancel()}
-          @pointerleave=${() => this._onNodePointerCancel()}
+          @pointerdown=${(e) => this._onNodePointerDown(e, gridHold, c.grid_power_entity)}
+          @pointerup=${() => this._clearHoldTimer()}
+          @pointercancel=${() => this._clearHoldTimer()}
+          @pointerleave=${() => this._clearHoldTimer()}
+          @click=${(e) => this._onNodeClick(e, gridTap, c.grid_power_entity, null)}
         >
           <ha-ripple></ha-ripple>
           <div class="node-head">
@@ -1246,10 +1332,11 @@ class PassableSolarFlowCard extends LitElement {
         <button
           type="button"
           class="flow-node node-battery ${battActive ? (m.battChargingKw >= 0.01 ? "is-charging" : "is-discharging") : dimIdle && !m.offGrid ? "is-idle-dim" : ""}"
-          @pointerdown=${() => this._onNodePointerDown(battHold, c.battery_power_entity || c.battery_soc_entity)}
-          @pointerup=${() => this._onNodePointerUp(battTap, c.battery_power_entity || c.battery_soc_entity, null)}
-          @pointercancel=${() => this._onNodePointerCancel()}
-          @pointerleave=${() => this._onNodePointerCancel()}
+          @pointerdown=${(e) => this._onNodePointerDown(e, battHold, c.battery_power_entity || c.battery_soc_entity)}
+          @pointerup=${() => this._clearHoldTimer()}
+          @pointercancel=${() => this._clearHoldTimer()}
+          @pointerleave=${() => this._clearHoldTimer()}
+          @click=${(e) => this._onNodeClick(e, battTap, c.battery_power_entity || c.battery_soc_entity, null)}
         >
           <ha-ripple></ha-ripple>
           <div class="node-head">
@@ -1267,10 +1354,11 @@ class PassableSolarFlowCard extends LitElement {
         <button
           type="button"
           class="flow-node node-home ${homeActive ? "is-active" : ""} ${hasFlankers ? "has-branches" : ""}"
-          @pointerdown=${() => this._onNodePointerDown(homeHold, c.home_power_entity)}
-          @pointerup=${() => this._onNodePointerUp(homeTap, c.home_power_entity, null)}
-          @pointercancel=${() => this._onNodePointerCancel()}
-          @pointerleave=${() => this._onNodePointerCancel()}
+          @pointerdown=${(e) => this._onNodePointerDown(e, homeHold, c.home_power_entity)}
+          @pointerup=${() => this._clearHoldTimer()}
+          @pointercancel=${() => this._clearHoldTimer()}
+          @pointerleave=${() => this._clearHoldTimer()}
+          @click=${(e) => this._onNodeClick(e, homeTap, c.home_power_entity, null)}
         >
           <ha-ripple></ha-ripple>
           <div class="node-head">
@@ -1472,7 +1560,22 @@ class PassableSolarFlowCard extends LitElement {
         : null;
 
     return html`
-      <div class="popup-scrim" @click=${() => this._closeSolarForecastModal()}>
+      <div
+        class="popup-scrim"
+        @pointerdown=${(e) => {
+          this._scrimPointerDown = e.target === e.currentTarget;
+        }}
+        @click=${(e) => {
+          const canClose =
+            e.target === e.currentTarget &&
+            this._scrimPointerDown &&
+            Date.now() - this._modalOpenedAt > 250;
+          this._scrimPointerDown = false;
+          if (canClose) {
+            this._closeSolarForecastModal();
+          }
+        }}
+      >
         <div class="popup-dialog" role="dialog" aria-modal="true" aria-label="Solar Forecast" @click=${(e) => e.stopPropagation()}>
           <div class="popup-header">
             <button type="button" class="close-button" aria-label="Close" @click=${() => this._closeSolarForecastModal()}>
@@ -1943,6 +2046,7 @@ class PassableSolarFlowCard extends LitElement {
         padding: 8px 10px;
         text-align: left;
         cursor: pointer;
+        touch-action: manipulation;
         background: var(--m3-surface);
         box-sizing: border-box;
         transition: transform var(--m3-spatial-fast), border-color var(--m3-effects-fast);
@@ -1986,6 +2090,7 @@ class PassableSolarFlowCard extends LitElement {
         background: var(--m3-surface);
         text-align: left;
         cursor: pointer;
+        touch-action: manipulation;
         display: flex;
         flex-direction: column;
         justify-content: space-between;
@@ -2158,6 +2263,7 @@ class PassableSolarFlowCard extends LitElement {
         padding: 6px 8px;
         text-align: left;
         cursor: pointer;
+        touch-action: manipulation;
         box-sizing: border-box;
         display: flex;
         flex-direction: column;
@@ -2548,6 +2654,7 @@ class PassableSolarFlowCard extends LitElement {
         align-items: center;
         justify-content: center;
         cursor: pointer;
+        touch-action: manipulation;
         flex-shrink: 0;
       }
       .close-button ha-icon {
