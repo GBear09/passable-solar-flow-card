@@ -1,6 +1,6 @@
 /**
  * Passable Solar Flow Card
- * Version: 1.4.2
+ * Version: 1.4.3
  * GitHub: https://github.com/GBear09/passable-solar-flow-card
  *
  * Ultra-low-CPU Material 3 Expressive power flow card for Home Assistant.
@@ -10,7 +10,7 @@
  * daily net cost/credit, self-powered percentage, and off-grid backup estimates.
  */
 
-const CARD_VERSION = "1.4.2";
+const CARD_VERSION = "1.4.3";
 
 const LitElement = Object.getPrototypeOf(
   customElements.get("ha-panel-lovelace") ||
@@ -220,6 +220,7 @@ class PassableSolarFlowCard extends LitElement {
       config: {},
       _pageHidden: { state: true },
       _forecastModalOpen: { state: true },
+      _forecastModalClosing: { state: true },
       _forecastLoading: { state: true },
       _forecastError: { state: true },
       _forecastData: { state: true },
@@ -235,6 +236,20 @@ class PassableSolarFlowCard extends LitElement {
     this._trackedEntities = [];
     this._prevSnapshots = new Map();
     this._forecastModalOpen = false;
+    this._forecastModalClosing = false;
+    this._closeModalTimer = null;
+    this._swipeResetTimer = null;
+    this._scrollLockedElements = null;
+    this._scrollGuardOverlay = null;
+    this._guardTouchY = 0;
+    this._guardTouchX = 0;
+    this._popupTouchStartY = undefined;
+    this._popupTouchStartX = undefined;
+    this._popupTouchCurrentY = undefined;
+    this._popupTouchTarget = null;
+    this._popupTouchInScroll = false;
+    this._popupTouchDragging = false;
+    this._popupTouchLockedHorizontal = false;
     this._forecastLoading = false;
     this._forecastError = null;
     this._forecastData = null;
@@ -247,6 +262,13 @@ class PassableSolarFlowCard extends LitElement {
     this._forecastFetchedAt = 0;
     this._forecastDayKey = null;
     this._forecastReqId = 0;
+    this._onOverlayWheel = this._onOverlayWheel.bind(this);
+    this._onOverlayTouchStart = this._onOverlayTouchStart.bind(this);
+    this._onOverlayTouchMove = this._onOverlayTouchMove.bind(this);
+    this._handlePopupTouchStart = this._handlePopupTouchStart.bind(this);
+    this._handlePopupTouchMove = this._handlePopupTouchMove.bind(this);
+    this._handlePopupTouchEnd = this._handlePopupTouchEnd.bind(this);
+    this._handlePopupTouchCancel = this._handlePopupTouchCancel.bind(this);
     this._onVisibilityChange = () => {
       this._pageHidden = document.hidden;
     };
@@ -265,6 +287,14 @@ class PassableSolarFlowCard extends LitElement {
     }
   }
 
+  updated() {
+    if (this._forecastModalOpen) {
+      this._attachOverlayScrollGuard();
+    } else {
+      this._detachOverlayScrollGuard();
+    }
+  }
+
   disconnectedCallback() {
     super.disconnectedCallback();
     if (typeof document !== "undefined") {
@@ -275,6 +305,10 @@ class PassableSolarFlowCard extends LitElement {
       clearTimeout(this._holdTimer);
       this._holdTimer = null;
     }
+    clearTimeout(this._closeModalTimer);
+    clearTimeout(this._swipeResetTimer);
+    this._detachOverlayScrollGuard();
+    this._unlockBackgroundScroll();
   }
 
   setConfig(config) {
@@ -434,6 +468,7 @@ class PassableSolarFlowCard extends LitElement {
       changedProperties.has("config") ||
       changedProperties.has("_pageHidden") ||
       changedProperties.has("_forecastModalOpen") ||
+      changedProperties.has("_forecastModalClosing") ||
       changedProperties.has("_forecastLoading") ||
       changedProperties.has("_forecastError") ||
       changedProperties.has("_forecastData") ||
@@ -786,18 +821,349 @@ class PassableSolarFlowCard extends LitElement {
     this._executeAction(tapAction, defaultEntityId, fallbackNavPath);
   }
 
+  _fireHaptic(type = "light") {
+    const event = new Event("haptic", { bubbles: true, composed: true });
+    event.detail = type;
+    this.dispatchEvent(event);
+  }
+
+  _lockBackgroundScroll() {
+    if (this._scrollLockedElements) return;
+    const lockMap = (window.__passableScrollLocks =
+      window.__passableScrollLocks || new Map());
+    const targets = new Set();
+    if (document.documentElement) targets.add(document.documentElement);
+    if (document.body) targets.add(document.body);
+    if (document.scrollingElement) targets.add(document.scrollingElement);
+
+    let node = this.parentNode;
+    while (node) {
+      if (node.nodeType === 1) {
+        const oy = window.getComputedStyle(node).overflowY;
+        if (oy === "auto" || oy === "scroll" || oy === "overlay" || node.id === "view") {
+          targets.add(node);
+        }
+      }
+      node = node.parentNode || node.host || null;
+    }
+
+    const locked = [];
+    targets.forEach((el) => {
+      let entry = lockMap.get(el);
+      if (!entry) {
+        entry = {
+          count: 0,
+          overflow: el.style.overflow,
+          overflowY: el.style.overflowY,
+          overscrollBehavior: el.style.overscrollBehavior,
+        };
+        lockMap.set(el, entry);
+      }
+      if (entry.count === 0) {
+        el.style.overflowY = "hidden";
+        el.style.overscrollBehavior = "none";
+      }
+      entry.count += 1;
+      locked.push(el);
+    });
+    this._scrollLockedElements = locked;
+  }
+
+  _unlockBackgroundScroll() {
+    if (!this._scrollLockedElements) return;
+    const lockMap = window.__passableScrollLocks;
+    this._scrollLockedElements.forEach((el) => {
+      const entry = lockMap && lockMap.get(el);
+      if (!entry) return;
+      entry.count -= 1;
+      if (entry.count <= 0) {
+        el.style.overflow = entry.overflow;
+        el.style.overflowY = entry.overflowY;
+        el.style.overscrollBehavior = entry.overscrollBehavior;
+        lockMap.delete(el);
+      }
+    });
+    this._scrollLockedElements = null;
+  }
+
+  _attachOverlayScrollGuard() {
+    const overlay = this.shadowRoot?.querySelector(".popup-overlay");
+    if (overlay === this._scrollGuardOverlay) return;
+    this._detachOverlayScrollGuard();
+    if (!overlay) return;
+    overlay.addEventListener("wheel", this._onOverlayWheel, { passive: false });
+    overlay.addEventListener("touchstart", this._onOverlayTouchStart, { passive: true });
+    overlay.addEventListener("touchmove", this._onOverlayTouchMove, { passive: false });
+    this._scrollGuardOverlay = overlay;
+  }
+
+  _detachOverlayScrollGuard() {
+    if (!this._scrollGuardOverlay) return;
+    this._scrollGuardOverlay.removeEventListener("wheel", this._onOverlayWheel);
+    this._scrollGuardOverlay.removeEventListener("touchstart", this._onOverlayTouchStart);
+    this._scrollGuardOverlay.removeEventListener("touchmove", this._onOverlayTouchMove);
+    this._scrollGuardOverlay = null;
+  }
+
+  _findModalScrollContainer(ev, overlay) {
+    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+    const contentEl = overlay ? overlay.querySelector(".popup-content") : null;
+    if (!contentEl || !path.includes(contentEl)) return null;
+    for (const el of path) {
+      if (el === overlay) break;
+      if (!el || el.nodeType !== 1 || !contentEl.contains(el)) continue;
+      const oy = window.getComputedStyle(el).overflowY;
+      if (
+        (oy === "auto" || oy === "scroll" || oy === "overlay") &&
+        el.scrollHeight > el.clientHeight + 1
+      ) {
+        return el;
+      }
+    }
+    return null;
+  }
+
+  _isInteractiveDragTarget(ev) {
+    const path = typeof ev.composedPath === "function" ? ev.composedPath() : [];
+    return path.some((el) => {
+      if (!el || el.nodeType !== 1) return false;
+      return (
+        el.tagName === "INPUT" ||
+        el.tagName === "SELECT" ||
+        el.tagName === "TEXTAREA" ||
+        el.tagName === "HA-SLIDER"
+      );
+    });
+  }
+
+  _onOverlayWheel(ev) {
+    const scroller = this._findModalScrollContainer(ev, this._scrollGuardOverlay);
+    if (!scroller) {
+      if (ev.cancelable) ev.preventDefault();
+      return;
+    }
+    const atTop = scroller.scrollTop <= 0;
+    const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
+    if ((ev.deltaY < 0 && atTop) || (ev.deltaY > 0 && atBottom)) {
+      if (ev.cancelable) ev.preventDefault();
+    }
+  }
+
+  _onOverlayTouchStart(ev) {
+    if (ev.touches && ev.touches.length === 1) {
+      this._guardTouchY = ev.touches[0].clientY;
+      this._guardTouchX = ev.touches[0].clientX;
+    }
+  }
+
+  _onOverlayTouchMove(ev) {
+    if (!ev.touches || ev.touches.length !== 1 || this._isInteractiveDragTarget(ev)) {
+      return;
+    }
+    const curY = ev.touches[0].clientY;
+    const curX = ev.touches[0].clientX;
+    const dy = curY - this._guardTouchY;
+    const dx = curX - this._guardTouchX;
+    this._guardTouchY = curY;
+    this._guardTouchX = curX;
+    if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 4) return;
+    const scroller = this._findModalScrollContainer(ev, this._scrollGuardOverlay);
+    if (!scroller) {
+      if (ev.cancelable) ev.preventDefault();
+      return;
+    }
+    const atTop = scroller.scrollTop <= 0;
+    const atBottom = scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 1;
+    if ((dy > 0 && atTop) || (dy < 0 && atBottom)) {
+      if (ev.cancelable) ev.preventDefault();
+    }
+  }
+
+  _handlePopupTouchStart(e) {
+    if (!e.touches || e.touches.length !== 1) return;
+    if (this._forecastModalClosing || this._isInteractiveDragTarget(e)) return;
+    const popupContent = e.currentTarget;
+    const scrollArea = popupContent.querySelector(".modal-scroll-area");
+    const inScroll = Boolean(scrollArea && e.target && scrollArea.contains(e.target));
+    if (inScroll && scrollArea.scrollTop > 0) return;
+
+    clearTimeout(this._swipeResetTimer);
+    this._popupTouchStartY = e.touches[0].clientY;
+    this._popupTouchStartX = e.touches[0].clientX;
+    this._popupTouchCurrentY = this._popupTouchStartY;
+    this._popupTouchTarget = popupContent;
+    this._popupTouchInScroll = inScroll;
+    this._popupTouchDragging = false;
+    this._popupTouchLockedHorizontal = false;
+  }
+
+  _handlePopupTouchMove(e) {
+    if (
+      this._popupTouchStartY === undefined ||
+      !this._popupTouchTarget ||
+      this._popupTouchLockedHorizontal
+    ) {
+      return;
+    }
+    if (!e.touches || e.touches.length !== 1) return;
+    const popupContent = this._popupTouchTarget;
+    const curY = e.touches[0].clientY;
+    const curX = e.touches[0].clientX;
+    const dy = curY - this._popupTouchStartY;
+    const dx = curX - (this._popupTouchStartX ?? curX);
+
+    if (!this._popupTouchDragging) {
+      if (Math.abs(dx) > Math.abs(dy) && Math.abs(dx) > 8) {
+        this._popupTouchLockedHorizontal = true;
+        return;
+      }
+      if (this._popupTouchInScroll) {
+        const scrollArea = popupContent.querySelector(".modal-scroll-area");
+        if (scrollArea && scrollArea.scrollTop > 0) {
+          this._popupTouchStartY = undefined;
+          this._popupTouchTarget = null;
+          return;
+        }
+      }
+      if (dy > 6) {
+        this._popupTouchDragging = true;
+        clearTimeout(this._swipeResetTimer);
+        popupContent.style.animation = "none";
+        popupContent.style.transition = "none";
+      } else {
+        return;
+      }
+    }
+
+    if (dy > 0) {
+      if (e.cancelable) e.preventDefault();
+      this._popupTouchCurrentY = curY;
+      popupContent.style.transform = `translateY(${dy}px)`;
+      const overlay =
+        popupContent.closest?.(".popup-overlay") ||
+        this.shadowRoot?.querySelector(".popup-overlay");
+      if (overlay) {
+        overlay.style.animation = "none";
+        overlay.style.opacity = String(Math.max(0.2, 1 - dy / 360));
+      }
+    } else {
+      this._popupTouchCurrentY = this._popupTouchStartY;
+      popupContent.style.transform = "translateY(0px)";
+    }
+  }
+
+  _snapBackPopupSheet(popupContent, overlay) {
+    popupContent.style.transition = "transform 250ms cubic-bezier(0.2, 0, 0, 1)";
+    popupContent.style.transform = "translateY(0px)";
+    if (overlay) {
+      overlay.style.transition = "opacity 250ms cubic-bezier(0.2, 0, 0, 1)";
+      overlay.style.opacity = "1";
+    }
+    this._swipeResetTimer = setTimeout(() => {
+      popupContent.style.transition = "";
+      popupContent.style.transform = "";
+      popupContent.style.animation = "";
+      if (overlay) {
+        overlay.style.transition = "";
+        overlay.style.opacity = "";
+        overlay.style.animation = "";
+      }
+    }, 250);
+  }
+
+  _handlePopupTouchEnd() {
+    if (this._popupTouchStartY === undefined || !this._popupTouchTarget) return;
+    const popupContent = this._popupTouchTarget;
+    const overlay =
+      popupContent.closest?.(".popup-overlay") ||
+      this.shadowRoot?.querySelector(".popup-overlay");
+    const wasDragging = this._popupTouchDragging;
+    const deltaY =
+      wasDragging && this._popupTouchCurrentY !== undefined
+        ? this._popupTouchCurrentY - this._popupTouchStartY
+        : 0;
+
+    this._popupTouchStartY = undefined;
+    this._popupTouchStartX = undefined;
+    this._popupTouchCurrentY = undefined;
+    this._popupTouchTarget = null;
+    this._popupTouchInScroll = false;
+    this._popupTouchDragging = false;
+    this._popupTouchLockedHorizontal = false;
+
+    if (deltaY > 80) {
+      this._fireHaptic("light");
+      this._forecastModalClosing = true;
+      popupContent.style.transition = "transform 180ms ease-in, opacity 180ms ease-in";
+      popupContent.style.transform = "translateY(100%)";
+      popupContent.style.opacity = "0";
+      if (overlay) {
+        overlay.style.transition = "opacity 180ms ease-in";
+        overlay.style.opacity = "0";
+      }
+      clearTimeout(this._closeModalTimer);
+      this._closeModalTimer = setTimeout(() => {
+        this._finalizeCloseSolarForecastModal();
+      }, 180);
+    } else if (wasDragging) {
+      this._snapBackPopupSheet(popupContent, overlay);
+    }
+  }
+
+  _handlePopupTouchCancel() {
+    if (this._popupTouchStartY === undefined || !this._popupTouchTarget) return;
+    const popupContent = this._popupTouchTarget;
+    const overlay =
+      popupContent.closest?.(".popup-overlay") ||
+      this.shadowRoot?.querySelector(".popup-overlay");
+    const wasDragging = this._popupTouchDragging;
+
+    this._popupTouchStartY = undefined;
+    this._popupTouchStartX = undefined;
+    this._popupTouchCurrentY = undefined;
+    this._popupTouchTarget = null;
+    this._popupTouchInScroll = false;
+    this._popupTouchDragging = false;
+    this._popupTouchLockedHorizontal = false;
+
+    if (wasDragging) {
+      this._snapBackPopupSheet(popupContent, overlay);
+    }
+  }
+
   async _openSolarForecastModal(initialDay = "today") {
     const now = new Date();
     const dayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
     const hasSameDayCache = Boolean(this._forecastData) && this._forecastDayKey === dayKey;
     const hasFreshCache = hasSameDayCache && Date.now() - this._forecastFetchedAt < 120000;
 
+    clearTimeout(this._closeModalTimer);
+    clearTimeout(this._swipeResetTimer);
+    const existingOverlay = this.shadowRoot?.querySelector(".popup-overlay");
+    const existingContent = this.shadowRoot?.querySelector(".popup-content");
+    if (existingOverlay) {
+      existingOverlay.classList.remove("closing");
+      existingOverlay.style.transition = "";
+      existingOverlay.style.opacity = "";
+      existingOverlay.style.animation = "";
+    }
+    if (existingContent) {
+      existingContent.classList.remove("closing");
+      existingContent.style.transition = "";
+      existingContent.style.transform = "";
+      existingContent.style.opacity = "";
+      existingContent.style.animation = "";
+    }
+
+    this._fireHaptic("light");
+    this._forecastModalClosing = false;
     this._modalOpenedAt = Date.now();
     this._scrimPointerDown = false;
     this._forecastModalOpen = true;
     this._forecastDay = initialDay === "tomorrow" ? "tomorrow" : "today";
     this._forecastHoverIdx = null;
     this._forecastError = null;
+    this._lockBackgroundScroll();
 
     if (hasFreshCache) {
       this._forecastLoading = false;
@@ -825,10 +1191,35 @@ class PassableSolarFlowCard extends LitElement {
     }
   }
 
-  _closeSolarForecastModal() {
+  _closeSolarForecastModal(immediate = false) {
+    if (!this._forecastModalOpen) return;
+    if (immediate) {
+      clearTimeout(this._closeModalTimer);
+      clearTimeout(this._swipeResetTimer);
+      this._finalizeCloseSolarForecastModal();
+      return;
+    }
+    if (this._forecastModalClosing) return;
+    this._fireHaptic("light");
+    clearTimeout(this._swipeResetTimer);
+    this._forecastModalClosing = true;
+    const overlay = this.shadowRoot?.querySelector(".popup-overlay");
+    const content = this.shadowRoot?.querySelector(".popup-content");
+    if (overlay) overlay.classList.add("closing");
+    if (content) content.classList.add("closing");
+    clearTimeout(this._closeModalTimer);
+    this._closeModalTimer = setTimeout(() => {
+      this._finalizeCloseSolarForecastModal();
+    }, 180);
+  }
+
+  _finalizeCloseSolarForecastModal() {
     this._forecastModalOpen = false;
+    this._forecastModalClosing = false;
     this._forecastHoverIdx = null;
     this._scrimPointerDown = false;
+    this._detachOverlayScrollGuard();
+    this._unlockBackgroundScroll();
   }
 
   _getSunBounds() {
@@ -1478,6 +1869,7 @@ class PassableSolarFlowCard extends LitElement {
         isToday && hoverIdx !== null && hoverIdx < actual.length ? actual[hoverIdx] : null;
 
       const onPointerMove = (e) => {
+        if (this._popupTouchDragging) return;
         const rect = e.currentTarget.getBoundingClientRect();
         const relX = ((e.clientX - rect.left) / rect.width) * W;
         const h = Math.max(0, Math.min(23.75, ((relX - padL) / cw) * 24));
@@ -1492,6 +1884,7 @@ class PassableSolarFlowCard extends LitElement {
           <svg
             class="forecast-svg"
             viewBox="0 0 ${W} ${H}"
+            @pointerdown=${onPointerMove}
             @pointermove=${onPointerMove}
             @pointerleave=${() => {
               this._forecastHoverIdx = null;
@@ -1545,7 +1938,7 @@ class PassableSolarFlowCard extends LitElement {
                 `
               : html`
                   <span class="legend-item"><i class="legend-solid"></i>Actual</span>
-                  <span class="legend-item"><i class="legend-dash"></i>Forecast (hover chart to inspect)</span>
+                  <span class="legend-item"><i class="legend-dash"></i>Forecast (tap or hover to inspect)</span>
                 `}
           </div>
         </div>
@@ -1561,7 +1954,7 @@ class PassableSolarFlowCard extends LitElement {
 
     return html`
       <div
-        class="popup-scrim"
+        class="popup-overlay ${this._forecastModalClosing ? "closing" : ""}"
         @pointerdown=${(e) => {
           this._scrimPointerDown = e.target === e.currentTarget;
         }}
@@ -1576,23 +1969,79 @@ class PassableSolarFlowCard extends LitElement {
           }
         }}
       >
-        <div class="popup-dialog" role="dialog" aria-modal="true" aria-label="Solar Forecast" @click=${(e) => e.stopPropagation()}>
+        <div
+          class="popup-content ${this._forecastModalClosing ? "closing" : ""}"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Solar Forecast"
+          @click=${(e) => e.stopPropagation()}
+          @touchstart=${this._handlePopupTouchStart}
+          @touchmove=${this._handlePopupTouchMove}
+          @touchend=${this._handlePopupTouchEnd}
+          @touchcancel=${this._handlePopupTouchCancel}
+        >
+          <div class="drag-handle" aria-hidden="true"></div>
+
           <div class="popup-header">
-            <button type="button" class="close-button" aria-label="Close" @click=${() => this._closeSolarForecastModal()}>
+            <button
+              type="button"
+              class="close-button"
+              aria-label="Close"
+              title="Close"
+              @click=${() => this._closeSolarForecastModal()}
+            >
               <ha-ripple></ha-ripple>
               <ha-icon icon="mdi:close"></ha-icon>
             </button>
-            <div class="popup-title-wrap">
-              <div class="popup-title">Solar Forecast vs. Actual</div>
-              <div class="popup-sub tabular">${_fmtKw(m.solarKw, false, this.config.kilo_decimals ?? 2)} now</div>
-            </div>
-            <div class="seg-toggle">
-              <button type="button" class="${isToday ? "active" : ""}" @click=${() => { this._forecastDay = "today"; this._forecastHoverIdx = null; }}>Today</button>
-              <button type="button" class="${!isToday ? "active" : ""}" @click=${() => { this._forecastDay = "tomorrow"; this._forecastHoverIdx = null; }}>Tmrw</button>
+            <div class="popup-header-left">
+              <div class="popup-badge-icon">
+                <ha-icon icon="mdi:solar-power-variant"></ha-icon>
+              </div>
+              <div class="popup-title-stack">
+                <h3>Solar Forecast vs. Actual</h3>
+                <div class="popup-header-sub tabular">${_fmtKw(m.solarKw, false, this.config.kilo_decimals ?? 2)} now</div>
+              </div>
             </div>
           </div>
 
-          <div class="popup-body">
+          <div class="popup-tabs" role="tablist" aria-label="Forecast Day">
+            <button
+              type="button"
+              role="tab"
+              aria-selected="${isToday ? "true" : "false"}"
+              class="popup-tab ${isToday ? "active-tab" : ""}"
+              @click=${() => {
+                if (!isToday) {
+                  this._fireHaptic("light");
+                  this._forecastDay = "today";
+                  this._forecastHoverIdx = null;
+                }
+              }}
+            >
+              <ha-ripple></ha-ripple>
+              <ha-icon icon="mdi:weather-sunny"></ha-icon>
+              <span>Today</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected="${!isToday ? "true" : "false"}"
+              class="popup-tab ${!isToday ? "active-tab" : ""}"
+              @click=${() => {
+                if (isToday) {
+                  this._fireHaptic("light");
+                  this._forecastDay = "tomorrow";
+                  this._forecastHoverIdx = null;
+                }
+              }}
+            >
+              <ha-ripple></ha-ripple>
+              <ha-icon icon="mdi:calendar-arrow-right"></ha-icon>
+              <span>Tomorrow</span>
+            </button>
+          </div>
+
+          <div class="modal-scroll-area thin-scroll">
             ${plotChart()}
 
             <div class="forecast-stats-grid tabular">
@@ -1619,7 +2068,14 @@ class PassableSolarFlowCard extends LitElement {
             ${navPath
               ? html`
                   <div class="popup-footer">
-                    <button type="button" class="popup-nav-btn" @click=${() => { this._closeSolarForecastModal(); _navigate(navPath); }}>
+                    <button
+                      type="button"
+                      class="popup-nav-btn"
+                      @click=${() => {
+                        this._closeSolarForecastModal(true);
+                        _navigate(navPath);
+                      }}
+                    >
                       <ha-ripple></ha-ripple>
                       <ha-icon icon="mdi:solar-power-variant"></ha-icon>
                       <span>Open Solar Stats</span>
@@ -1823,7 +2279,7 @@ class PassableSolarFlowCard extends LitElement {
         --m3-surface-low: var(--md-sys-color-surface-container-low, var(--card-background-color, #ffffff));
         --m3-surface: var(--md-sys-color-surface-container, var(--secondary-background-color, #f4f6f9));
         --m3-surface-high: var(--md-sys-color-surface-container-high, var(--divider-color, #e6eaf0));
-        --m3-surface-highest: var(--md-sys-color-surface-container-highest, #dde3ec);
+        --m3-surface-highest: var(--md-sys-color-surface-container-highest, color-mix(in srgb, var(--m3-on-surface) 12%, var(--m3-surface-low)));
         --m3-on-surface: var(--md-sys-color-on-surface, var(--primary-text-color));
         --m3-on-surface-variant: var(--md-sys-color-on-surface-variant, var(--secondary-text-color));
         --m3-outline: var(--md-sys-color-outline, var(--divider-color));
@@ -1831,6 +2287,8 @@ class PassableSolarFlowCard extends LitElement {
 
         /* Material 3 Accent & Semantic Roles */
         --m3-primary: var(--md-sys-color-primary, var(--primary-color, #03a9f4));
+        --m3-secondary-container: var(--md-sys-color-secondary-container, color-mix(in srgb, var(--m3-primary) 14%, var(--m3-surface-high)));
+        --m3-on-secondary-container: var(--md-sys-color-on-secondary-container, var(--m3-on-surface));
         --m3-good: var(--success-color, #16a34a);
         --m3-warn: var(--warning-color, #d97706);
         --m3-danger: var(--error-color, #dc2626);
@@ -1858,7 +2316,13 @@ class PassableSolarFlowCard extends LitElement {
 
         /* Material 3 Expressive Spring Motion */
         --m3-spatial-fast: var(--md-sys-motion-expressive-spatial-fast, 350ms cubic-bezier(0.42, 1.67, 0.21, 0.90));
+        --m3-spatial-default: var(--md-sys-motion-expressive-spatial-default, 500ms cubic-bezier(0.38, 1.21, 0.22, 1.00));
         --m3-effects-fast: var(--md-sys-motion-expressive-effects-fast, 150ms cubic-bezier(0.31, 0.94, 0.34, 1.00));
+        --m3-effects-default: var(--md-sys-motion-expressive-effects-default, 200ms cubic-bezier(0.34, 0.80, 0.34, 1.00));
+
+        /* State Layers & Focus */
+        --m3-state-hover: color-mix(in srgb, var(--m3-on-surface) 8%, transparent);
+        --m3-state-press: color-mix(in srgb, var(--m3-on-surface) 12%, transparent);
         --m3-focus-ring: var(--wa-focus-ring, 3px solid var(--md-sys-color-secondary, var(--m3-primary)));
       }
 
@@ -2612,94 +3076,237 @@ class PassableSolarFlowCard extends LitElement {
         --mdc-icon-size: 13px;
       }
 
-      /* Solar Forecast Modal (no backdrop-filter, M3 adaptive surface) */
-      .popup-scrim {
+      /* Solar Forecast Modal (Passable M3 Expressive Dialog & Mobile Bottom Sheet) */
+      @keyframes ha-popup-backdrop-fade-in { from { opacity: 0; } to { opacity: 1; } }
+      @keyframes ha-popup-backdrop-fade-out { from { opacity: 1; } to { opacity: 0; } }
+      @keyframes ha-popup-dialog-in {
+        from { opacity: 0; transform: translateY(20px) scale(0.96); }
+        to { opacity: 1; transform: translateY(0) scale(1); }
+      }
+      @keyframes ha-popup-dialog-out {
+        from { opacity: 1; transform: translateY(0) scale(1); }
+        to { opacity: 0; transform: translateY(12px) scale(0.97); }
+      }
+      @keyframes ha-popup-sheet-in {
+        from { opacity: 0.5; transform: translateY(100%); }
+        to { opacity: 1; transform: translateY(0); }
+      }
+      @keyframes ha-popup-sheet-out {
+        from { opacity: 1; transform: translateY(0); }
+        to { opacity: 0; transform: translateY(100%); }
+      }
+
+      .popup-overlay {
         position: fixed;
         inset: 0;
-        background: rgba(0, 0, 0, 0.52);
-        z-index: 9999;
+        background-color: var(--mdc-dialog-scrim-color, var(--dialog-backdrop-background, rgba(0, 0, 0, 0.32)));
+        backdrop-filter: var(--ha-dialog-scrim-backdrop-filter, var(--dialog-backdrop-filter, none));
+        -webkit-backdrop-filter: var(--ha-dialog-scrim-backdrop-filter, var(--dialog-backdrop-filter, none));
         display: flex;
         align-items: center;
         justify-content: center;
         padding: 16px;
         box-sizing: border-box;
+        overscroll-behavior: contain;
+        z-index: 9999;
+        animation: ha-popup-backdrop-fade-in var(--m3-effects-default) forwards;
+        will-change: opacity;
       }
-      .popup-dialog {
+      .popup-overlay.closing {
+        animation: ha-popup-backdrop-fade-out var(--m3-effects-fast) forwards;
+      }
+      .popup-content {
+        background-color: var(--ha-dialog-surface-background, var(--md-sys-color-surface-container-high, var(--m3-surface-low)));
+        color: var(--m3-on-surface);
+        border: none;
+        border-radius: var(--ha-dialog-border-radius, var(--m3-radius-card));
         width: 100%;
         max-width: 600px;
-        border-radius: var(--m3-radius-card);
-        background: var(--m3-surface-low);
-        border: 1px solid var(--m3-outline-variant);
-        box-shadow: var(--md-sys-elevation-level3, 0 8px 28px rgba(0, 0, 0, 0.28));
-        color: var(--m3-on-surface);
+        max-height: 90vh;
+        padding: 16px 18px 20px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+        box-shadow: var(--md-sys-elevation-level3, 0 16px 40px rgba(0, 0, 0, 0.35));
+        box-sizing: border-box;
         overflow: hidden;
+        overscroll-behavior: contain;
+        touch-action: pan-y;
+        animation: ha-popup-dialog-in var(--m3-spatial-default) forwards;
+        will-change: transform, opacity;
+      }
+      .popup-content.closing {
+        animation: ha-popup-dialog-out var(--m3-effects-fast) forwards;
+      }
+      .drag-handle {
+        display: none;
       }
       .popup-header {
         display: flex;
         align-items: center;
+        justify-content: flex-start;
         gap: 10px;
-        padding: 14px 16px;
-        border-bottom: 1px solid color-mix(in srgb, var(--m3-outline-variant) 55%, transparent);
+        padding-bottom: 10px;
+        border-bottom: 1px solid var(--m3-outline-variant);
+        flex-shrink: 0;
+      }
+      .popup-header-left {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+        flex: 1;
+      }
+      .popup-badge-icon {
+        width: 36px;
+        height: 36px;
+        border-radius: var(--m3-radius-md);
+        background: color-mix(in srgb, var(--psfc-solar) 18%, transparent);
+        color: var(--psfc-solar);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        flex-shrink: 0;
+      }
+      .popup-badge-icon ha-icon {
+        --mdc-icon-size: 20px;
+      }
+      .popup-title-stack {
+        min-width: 0;
+        flex: 1;
+      }
+      .popup-title-stack h3 {
+        margin: 0;
+        font-family: var(--ha-font-family-heading, var(--font-family, inherit));
+        font-size: var(--md-sys-typescale-title-large-size, 1.15rem);
+        font-weight: var(--md-sys-typescale-emphasized-title-large-weight, 600);
+        line-height: var(--md-sys-typescale-title-large-line-height, 1.3);
+        color: var(--ha-dialog-header-title-color, var(--m3-on-surface));
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .popup-header-sub {
+        font-size: 12px;
+        color: var(--m3-on-surface-variant);
       }
       .close-button {
         position: relative;
         overflow: hidden;
         width: 40px;
         height: 40px;
+        padding: 0;
         border-radius: var(--m3-radius-full);
-        border: 0;
-        background: var(--m3-surface-high);
-        color: var(--m3-on-surface);
-        display: inline-flex;
+        border: none;
+        background: transparent;
+        color: var(--m3-on-surface-variant);
+        display: flex;
         align-items: center;
         justify-content: center;
         cursor: pointer;
         touch-action: manipulation;
         flex-shrink: 0;
+        transition: border-radius var(--m3-spatial-fast), transform var(--m3-spatial-fast), background var(--m3-effects-fast), color var(--m3-effects-fast);
+      }
+      .close-button:hover {
+        background-color: var(--m3-state-hover);
+        color: var(--m3-on-surface);
+      }
+      .close-button:active {
+        background-color: var(--m3-state-press);
+        border-radius: var(--m3-radius-md);
+        transform: scale(0.92);
       }
       .close-button ha-icon {
         --mdc-icon-size: 20px;
       }
-      .popup-title-wrap {
-        flex: 1;
-        min-width: 0;
-      }
-      .popup-title {
-        font-size: 16px;
-        font-weight: 600;
-        line-height: 1.25;
-      }
-      .popup-sub {
-        font-size: 12px;
-        color: var(--m3-on-surface-variant);
-      }
-      .seg-toggle {
-        display: inline-flex;
-        border-radius: var(--m3-radius-full);
-        border: 1px solid var(--m3-outline-variant);
-        background: var(--m3-surface);
-        padding: 2px;
+      .popup-tabs {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        background: transparent;
+        padding: 0;
+        gap: 2px;
+        width: 100%;
+        box-sizing: border-box;
         flex-shrink: 0;
       }
-      .seg-toggle button {
-        border: 0;
-        background: transparent;
+      .popup-tab {
+        position: relative;
+        overflow: hidden;
+        min-width: 0;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 3px;
+        padding: 8px 4px;
+        min-height: 40px;
+        border-radius: 8px;
+        background: var(--m3-surface-highest);
+        border: 1px solid color-mix(in srgb, var(--m3-outline-variant) 45%, transparent);
         color: var(--m3-on-surface-variant);
-        padding: 5px 12px;
-        border-radius: var(--m3-radius-full);
-        font-size: 12px;
+        font-family: inherit;
+        font-size: 0.75rem;
+        line-height: 1.15;
         font-weight: 600;
+        text-align: center;
         cursor: pointer;
+        user-select: none;
+        touch-action: manipulation;
+        box-sizing: border-box;
+        transition: border-radius var(--m3-spatial-fast), transform var(--m3-spatial-fast), background var(--m3-effects-fast), color var(--m3-effects-fast), border-color var(--m3-effects-fast);
       }
-      .seg-toggle button.active {
-        background: var(--psfc-solar-bg);
-        color: var(--psfc-solar);
+      .popup-tab:first-child {
+        border-start-start-radius: var(--m3-radius-full);
+        border-end-start-radius: var(--m3-radius-full);
       }
-      .popup-body {
-        padding: 16px;
+      .popup-tab:last-child {
+        border-start-end-radius: var(--m3-radius-full);
+        border-end-end-radius: var(--m3-radius-full);
+      }
+      .popup-tab ha-icon {
+        --mdc-icon-size: 16px;
+        flex-shrink: 0;
+      }
+      .popup-tab:hover {
+        color: var(--m3-on-surface);
+        background: var(--m3-state-hover);
+      }
+      .popup-tab:active {
+        border-radius: 10px;
+        transform: scale(0.96);
+      }
+      .popup-tab.active-tab {
+        border-radius: var(--m3-radius-full);
+        background: var(--m3-secondary-container);
+        color: var(--m3-on-secondary-container);
+        border-color: color-mix(in srgb, var(--m3-primary) 40%, transparent);
+        font-weight: 700;
+        box-shadow: var(--md-sys-elevation-level1, 0 2px 6px rgba(0, 0, 0, 0.14));
+      }
+      .popup-tab.active-tab ha-icon {
+        color: var(--m3-on-secondary-container);
+      }
+      .modal-scroll-area {
+        overflow-y: auto;
+        overflow-x: hidden;
+        overscroll-behavior: contain;
+        -webkit-overflow-scrolling: touch;
+        touch-action: pan-y;
+        max-height: 64vh;
+        min-height: 0;
+        flex: 1 1 auto;
         display: flex;
         flex-direction: column;
         gap: 14px;
+        padding-right: 3px;
+      }
+      .thin-scroll::-webkit-scrollbar {
+        width: 5px;
+      }
+      .thin-scroll::-webkit-scrollbar-thumb {
+        background: color-mix(in srgb, var(--m3-on-surface-variant) 35%, transparent);
+        border-radius: var(--m3-radius-full);
       }
       .modal-state {
         padding: 40px 16px;
@@ -2719,6 +3326,7 @@ class PassableSolarFlowCard extends LitElement {
         width: 100%;
         height: auto;
         display: block;
+        touch-action: pan-y;
         border-radius: var(--m3-radius-md);
         background: var(--m3-surface);
       }
@@ -2802,15 +3410,71 @@ class PassableSolarFlowCard extends LitElement {
         font-size: 13px;
         font-weight: 600;
         cursor: pointer;
+        touch-action: manipulation;
+        transition: border-radius var(--m3-spatial-fast), transform var(--m3-spatial-fast), background var(--m3-effects-fast);
+      }
+      .popup-nav-btn:active {
+        border-radius: var(--m3-radius-md);
+        transform: scale(0.96);
       }
       .popup-nav-btn ha-icon {
         --mdc-icon-size: 16px;
+      }
+
+      @media (max-width: 768px) {
+        .popup-overlay {
+          align-items: flex-end;
+          justify-content: center;
+          padding: 0;
+          overscroll-behavior: contain;
+        }
+        .popup-content {
+          width: 100%;
+          max-width: 100%;
+          max-height: 90vh;
+          max-height: 90dvh;
+          border-radius: var(--ha-dialog-border-radius, 28px) var(--ha-dialog-border-radius, 28px) 0 0;
+          padding-bottom: max(24px, env(safe-area-inset-bottom, 24px));
+          animation: ha-popup-sheet-in var(--m3-spatial-default) forwards;
+        }
+        .popup-content.closing {
+          animation: ha-popup-sheet-out var(--m3-effects-fast) forwards;
+        }
+        .drag-handle {
+          display: block;
+          width: 32px;
+          height: 4px;
+          background-color: var(--ha-bottom-sheet-handle-color, var(--m3-on-surface-variant));
+          opacity: 0.4;
+          border-radius: var(--m3-radius-full);
+          margin: -4px auto 4px auto;
+          flex-shrink: 0;
+        }
+        .modal-scroll-area {
+          max-height: 70vh;
+          max-height: 70dvh;
+        }
+      }
+
+      @media (max-width: 600px) {
+        .forecast-stats-grid {
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
       }
 
       @media (prefers-reduced-motion: reduce) {
         .flow-pulse {
           animation: none !important;
           stroke-dasharray: none !important;
+        }
+        .popup-overlay,
+        .popup-content,
+        .close-button,
+        .popup-tab,
+        .popup-nav-btn {
+          animation-duration: 0.01ms !important;
+          animation-iteration-count: 1 !important;
+          transition-duration: 0.01ms !important;
         }
         .flow-node,
         .corner-node,

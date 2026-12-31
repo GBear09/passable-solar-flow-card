@@ -5,6 +5,11 @@ All notable changes to **Passable Solar Flow Card** will be documented in this f
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.3] - 2026-12-31
+
+### Changed
+- **Passable Mobile Bottom-Sheet Popup Parity**: Upgraded the Solar Forecast vs. Actual modal to match other Passable cards—docked bottom sheet with drag handle and bottom safe-area padding on mobile (`<= 768px`), swipe-down-to-dismiss with horizontal chart-scrub lock and haptic feedback, animated enter/exit transitions, shared ref-counted background scroll lock (`window.__passableScrollLocks`) and overlay scroll guard, connected Material 3 Expressive Today/Tomorrow `.popup-tabs`, tap-to-inspect chart support, and a 2-column stats grid on narrow screens (`<= 600px`) while preserving v1.4.2 touch ghost-click protection.
+
 ## [1.4.2] - 2026-12-29
 
 ### Fixed
